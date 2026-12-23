@@ -61,7 +61,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
@@ -76,6 +78,9 @@ import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.data.cache.ChapterCache
+import mihon.feature.translation.data.TranslationCoordinator
+import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.domain.model.TranslationStatus
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
@@ -127,6 +132,8 @@ class ReaderViewModel(
     private val coverCache: CoverCache,
     private val chapterCache: ChapterCache,
     private val downloadCache: DownloadCache,
+    private val translationCoordinator: TranslationCoordinator,
+    val translationPreferences: TranslationPreferences,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -192,6 +199,11 @@ class ReaderViewModel(
     /** The chapter of the page last selected, the only one that loads ahead. */
     @Volatile
     private var activeChapter: ReaderChapter? = null
+
+    @Volatile
+    private var activePage: ReaderPage? = null
+    private var activePageStatusJob: Job? = null
+    private var translationWatchJob: Job? = null
 
     /**
      * The time the chapter was started reading
@@ -323,6 +335,7 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        translationCoordinator.cancelAll()
         val currentChapters = state.value.viewerChapters
         if (currentChapters != null) {
             currentChapters.unref()
@@ -352,7 +365,15 @@ class ReaderViewModel(
                 val manga = getManga.await(mangaId) ?: error("Requested manga of id $mangaId not found")
                 val source = sourceManager.getOrStub(manga.source)
                 incognitoMode = getIncognitoState.await(manga.source)
-                mutableState.update { it.copy(manga = manga, source = source) }
+                val initialTranslationEnabled = translationPreferences.isEnabledForManga(manga.id, source.language)
+                mutableState.update {
+                    it.copy(
+                        manga = manga,
+                        source = source,
+                        translationEnabled = initialTranslationEnabled,
+                    )
+                }
+                startTranslationObservers(manga, source)
                 if (chapterId == -1L) chapterId = initialChapterId
 
                 loader = ChapterLoader(
@@ -387,6 +408,9 @@ class ReaderViewModel(
         loader: ChapterLoader,
         chapter: ReaderChapter,
     ): ViewerChapters {
+        if (activeChapter != null && activeChapter != chapter) {
+            translationCoordinator.cancelAll()
+        }
         loader.loadChapter(chapter)
 
         val chapterPos = chapterList.indexOf(chapter)
@@ -546,6 +570,7 @@ class ReaderViewModel(
         val pages = selectedChapter.pages ?: return
         activeChapter = selectedChapter
         selectedChapter.pageLoader?.onPageSelected(page)
+        bindActiveTranslationPage(page, pages)
 
         // Save last page read and mark as read if needed
         updateChapterProgress(selectedChapter, page)
@@ -940,6 +965,138 @@ class ReaderViewModel(
         mutableState.update { it.copy(dialog = null) }
     }
 
+    private fun startTranslationObservers(manga: Manga, source: Source) {
+        translationWatchJob?.cancel()
+        translationWatchJob = viewModelScope.launch {
+            launch {
+                translationPreferences.isEnabledForMangaFlow(manga.id, source.language)
+                    .collect { enabled ->
+                        mutableState.update { it.copy(translationEnabled = enabled) }
+                        if (enabled) {
+                            scheduleActivePageTranslation()
+                        } else {
+                            translationCoordinator.cancelAll()
+                        }
+                    }
+            }
+            launch {
+                combine(
+                    translationPreferences.fontScale.changes(),
+                    translationPreferences.sfxMode.changes(),
+                ) { scale, sfx -> scale to sfx }
+                    .drop(1)
+                    .collect {
+                        if (state.value.translationEnabled) {
+                            refreshActiveChapterTranslation()
+                        }
+                    }
+            }
+        }
+    }
+
+    private fun bindActiveTranslationPage(page: ReaderPage, chapterPages: List<ReaderPage>) {
+        val target = page.translationTarget
+        if (activePage !== target) {
+            activePage = target
+            activePageStatusJob?.cancel()
+            activePageStatusJob = viewModelScope.launch {
+                combine(
+                    target.translationStateFlow,
+                    target.translationRevisionFlow,
+                ) { status, _ -> status }
+                    .collect { status ->
+                        mutableState.update {
+                            it.copy(
+                                currentPageTranslationStatus = status,
+                                currentPageShowingOriginal = target.showOriginalOverride,
+                                currentPageHasTranslation = target.translatedStream != null,
+                            )
+                        }
+                    }
+            }
+        }
+        if (state.value.translationEnabled) {
+            translationCoordinator.onPageSelected(
+                chapterPages = chapterPages,
+                currentIndex = target.index,
+                mangaId = manga?.id,
+                mangaTitle = manga?.title,
+            )
+        }
+    }
+
+    private fun scheduleActivePageTranslation() {
+        val current = activePage ?: state.value.currentChapter?.pages?.firstOrNull() ?: return
+        val pages = current.chapter.pages ?: return
+        bindActiveTranslationPage(current, pages)
+    }
+
+    private fun refreshActiveChapterTranslation() {
+        val current = activePage ?: return
+        val pages = current.chapter.pages ?: return
+        translationCoordinator.refreshRenderedPages(
+            chapterPages = pages,
+            currentIndex = current.index,
+            mangaId = manga?.id,
+            mangaTitle = manga?.title,
+        )
+    }
+
+    fun toggleTranslation(): Boolean {
+        val newEnabled = !state.value.translationEnabled
+        translationPreferences.setEnabledForManga(mangaId, newEnabled)
+        mutableState.update { it.copy(translationEnabled = newEnabled) }
+        if (newEnabled) {
+            scheduleActivePageTranslation()
+        } else {
+            translationCoordinator.cancelAll()
+        }
+        return newEnabled
+    }
+
+    fun toggleShowOriginalForCurrentPage() {
+        activePage?.let(::toggleShowOriginal)
+    }
+
+    fun toggleShowOriginal(page: ReaderPage) {
+        val showingOriginal = translationCoordinator.toggleShowOriginal(page)
+        if (page.translationTarget === activePage) {
+            mutableState.update { it.copy(currentPageShowingOriginal = showingOriginal) }
+        }
+    }
+
+    fun retranslatePage(page: ReaderPage, forceLocal: Boolean = false) {
+        if (!state.value.translationEnabled) {
+            translationPreferences.setEnabledForManga(mangaId, true)
+            mutableState.update { it.copy(translationEnabled = true) }
+        }
+        translationCoordinator.retranslatePage(
+            page = page,
+            mangaId = manga?.id,
+            mangaTitle = manga?.title,
+            forceLocal = forceLocal,
+        )
+    }
+
+    fun retranslateCurrentPage(forceLocal: Boolean = false) {
+        activePage?.let { retranslatePage(it, forceLocal) }
+    }
+
+    fun openMangaGlossaryDialog() {
+        mutableState.update { it.copy(dialog = Dialog.MangaGlossary) }
+    }
+
+    fun getMangaGlossaryRaw(): String {
+        return translationPreferences.getMangaGlossaryRaw(mangaId)
+    }
+
+    fun saveMangaGlossary(raw: String) {
+        translationPreferences.setMangaGlossaryRaw(mangaId, raw)
+        if (state.value.translationEnabled) {
+            activePage?.let { retranslatePage(it) }
+        }
+    }
+
     /**
      * Saves the image of the selected page on the pictures directory and notifies the UI of the result.
      * There's also a notification to allow sharing the image somewhere else or deleting it.
@@ -962,13 +1119,15 @@ class ReaderViewModel(
             ""
         }
 
+        val inputStream = page.effectiveStream(state.value.translationEnabled) ?: page.stream ?: return
+
         // The save and its notification outlive the reader, the result event doesn't
         viewModelScope.launch {
             val result = appScope.async {
                 try {
                     val uri = imageSaver.save(
                         image = Image.Page(
-                            inputStream = page.stream!!,
+                            inputStream = inputStream,
                             name = filename,
                             location = Location.Pictures.create(relativePath),
                         ),
@@ -1000,12 +1159,14 @@ class ReaderViewModel(
 
         val filename = generateFilename(manga, page)
 
+        val inputStream = page.effectiveStream(state.value.translationEnabled) ?: page.stream ?: return
+
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 destDir.deleteRecursively()
                 val uri = imageSaver.save(
                     image = Image.Page(
-                        inputStream = page.stream!!,
+                        inputStream = inputStream,
                         name = filename,
                         location = Location.Cache,
                     ),
@@ -1103,6 +1264,10 @@ class ReaderViewModel(
         val currentPage: Int = -1,
         val dialog: Dialog? = null,
         val menuVisible: Boolean = false,
+        val translationEnabled: Boolean = false,
+        val currentPageTranslationStatus: TranslationStatus = TranslationStatus.Idle,
+        val currentPageShowingOriginal: Boolean = false,
+        val currentPageHasTranslation: Boolean = false,
     ) {
         val currentChapter: ReaderChapter?
             get() = viewerChapters?.currChapter
@@ -1116,6 +1281,7 @@ class ReaderViewModel(
         data object ReadingModeSelect : Dialog
         data object OrientationModeSelect : Dialog
         data class PageActions(val page: ReaderPage) : Dialog
+        data object MangaGlossary : Dialog
     }
 
     sealed interface Event {

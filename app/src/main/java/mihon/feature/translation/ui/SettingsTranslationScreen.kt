@@ -1,0 +1,519 @@
+package mihon.feature.translation.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedSecureTextField
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import eu.kanade.presentation.more.settings.Preference
+import eu.kanade.presentation.more.settings.screen.SearchableSettings
+import eu.kanade.presentation.more.settings.widget.PrefsHorizontalPadding
+import eu.kanade.presentation.more.settings.widget.PrefsVerticalPadding
+import eu.kanade.presentation.more.settings.widget.TitleFontSize
+import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import logcat.LogPriority
+import mihon.app.di.appGraph
+import mihon.feature.translation.data.TranslationCache
+import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
+import mihon.feature.translation.domain.model.SfxTranslationMode
+import mihon.feature.translation.domain.model.TranslationEngineMode
+import mihon.feature.translation.domain.model.TranslationStats
+import mihon.feature.translation.domain.model.TranslationStyle
+import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.roundedfilled.Visibility
+import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
+import tachiyomi.core.common.i18n.pluralStringResource
+import tachiyomi.core.common.util.system.logcat
+import tachiyomi.i18n.MR
+import tachiyomi.presentation.core.components.BaseSliderItem
+import tachiyomi.presentation.core.i18n.pluralStringResource
+import tachiyomi.presentation.core.i18n.stringResource
+import tachiyomi.presentation.core.util.collectAsState
+import java.text.NumberFormat
+import kotlin.math.roundToInt
+
+@Serializable
+data object SettingsTranslationScreen : SearchableSettings {
+
+    @ReadOnlyComposable
+    @Composable
+    override fun getTitleRes() = MR.strings.pref_category_translation
+
+    @Composable
+    override fun getPreferences(): List<Preference> {
+        val context = LocalContext.current
+        val graph = remember { context.appGraph }
+        val translationPreferences = remember { graph.translationPreferences }
+        val translationCache = remember { graph.translationCache }
+        val cloudTranslator = remember { graph.openAiCompatibleTranslator }
+
+        return listOf(
+            Preference.PreferenceItem.SwitchPreference(
+                preference = translationPreferences.enabledByDefault,
+                title = stringResource(MR.strings.pref_translation_enable_by_default),
+                subtitle = stringResource(MR.strings.pref_translation_enable_by_default_summary),
+            ),
+            Preference.PreferenceItem.SwitchPreference(
+                preference = translationPreferences.autoEnableForJapaneseSources,
+                title = stringResource(MR.strings.pref_translation_auto_enable_ja),
+                subtitle = stringResource(MR.strings.pref_translation_auto_enable_ja_summary),
+            ),
+            Preference.PreferenceItem.SliderPreference(
+                preference = translationPreferences.preloadPages,
+                valueRange = TranslationPreferences.MIN_PRELOAD_PAGES..TranslationPreferences.MAX_PRELOAD_PAGES,
+                title = stringResource(MR.strings.pref_translation_preload_pages),
+                valueText = { pluralStringResource(MR.plurals.pref_pages, it, it) },
+            ),
+            Preference.PreferenceItem.ListPreference(
+                preference = translationPreferences.engineMode,
+                entries = mapOf(
+                    TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK to
+                        stringResource(MR.strings.pref_translation_engine_cloud_with_fallback),
+                    TranslationEngineMode.CLOUD_ONLY to
+                        stringResource(MR.strings.pref_translation_engine_cloud_only),
+                    TranslationEngineMode.LOCAL_ONLY to
+                        stringResource(MR.strings.pref_translation_engine_local_only),
+                ),
+                title = stringResource(MR.strings.pref_translation_engine_mode),
+            ),
+            Preference.PreferenceItem.ListPreference(
+                preference = translationPreferences.translationStyle,
+                entries = mapOf(
+                    TranslationStyle.NATURAL to stringResource(MR.strings.pref_translation_style_natural),
+                    TranslationStyle.MILD_CLEAN to stringResource(MR.strings.pref_translation_style_mild_clean),
+                ),
+                title = stringResource(MR.strings.pref_translation_style),
+            ),
+            Preference.PreferenceItem.ListPreference(
+                preference = translationPreferences.sfxMode,
+                entries = mapOf(
+                    SfxTranslationMode.TRANSLATE_ALL to
+                        stringResource(MR.strings.pref_translation_sfx_translate_all),
+                    SfxTranslationMode.SPEECH_ONLY_KEEP_SFX to
+                        stringResource(MR.strings.pref_translation_sfx_speech_only),
+                    SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE to
+                        stringResource(MR.strings.pref_translation_sfx_floating_outline),
+                ),
+                title = stringResource(MR.strings.pref_translation_sfx_mode),
+            ),
+            getFontScalePreference(translationPreferences),
+            getCloudApiGroup(translationPreferences, cloudTranslator),
+            getStorageAndModelsGroup(translationPreferences, translationCache),
+        )
+    }
+
+    @Composable
+    private fun getFontScalePreference(
+        translationPreferences: TranslationPreferences,
+    ): Preference.PreferenceItem.CustomPreference {
+        val percentFormat = remember { NumberFormat.getPercentInstance() }
+        val fontScalePref = translationPreferences.fontScale
+        val fontScale by fontScalePref.collectAsState()
+        val sliderIntValue = (fontScale * 100f).roundToInt().coerceIn(70, 150)
+        val title = stringResource(MR.strings.pref_translation_font_scale)
+
+        return Preference.PreferenceItem.CustomPreference(
+            title = title,
+        ) {
+            BaseSliderItem(
+                value = sliderIntValue,
+                valueRange = 70..150 step 5,
+                steps = 15,
+                title = title,
+                valueString = percentFormat.format(sliderIntValue / 100f),
+                onChange = { newPercent ->
+                    val scaled = (newPercent / 100f).coerceIn(
+                        TranslationPreferences.MIN_FONT_SCALE,
+                        TranslationPreferences.MAX_FONT_SCALE,
+                    )
+                    fontScalePref.set(scaled)
+                },
+                titleStyle = MaterialTheme.typography.titleLarge.copy(fontSize = TitleFontSize),
+                modifier = Modifier.padding(
+                    horizontal = PrefsHorizontalPadding,
+                    vertical = PrefsVerticalPadding,
+                ),
+            )
+        }
+    }
+
+    @Composable
+    private fun getCloudApiGroup(
+        translationPreferences: TranslationPreferences,
+        cloudTranslator: OpenAiCompatibleTranslator,
+    ): Preference.PreferenceGroup {
+        val context = LocalContext.current
+        val scope = rememberCoroutineScope()
+
+        val apiKey by translationPreferences.cloudApiKey.collectAsState()
+        val glossaryRaw by translationPreferences.glossaryRaw.collectAsState()
+        val parsedGlossaryCount = remember(glossaryRaw) {
+            translationPreferences.parseGlossary(glossaryRaw).size
+        }
+
+        var showApiKeyDialog by remember { mutableStateOf(false) }
+        var showGlossaryDialog by remember { mutableStateOf(false) }
+        var connectionTestState by remember { mutableStateOf<ConnectionTestState>(ConnectionTestState.Idle) }
+
+        if (showApiKeyDialog) {
+            ApiKeyEditDialog(
+                initialKey = apiKey,
+                onConfirm = { updated ->
+                    translationPreferences.cloudApiKey.set(updated.trim())
+                    showApiKeyDialog = false
+                },
+                onDismissRequest = { showApiKeyDialog = false },
+            )
+        }
+
+        if (showGlossaryDialog) {
+            GlossaryEditDialog(
+                initialGlossary = glossaryRaw,
+                onConfirm = { updated ->
+                    translationPreferences.glossaryRaw.set(updated.trim())
+                    showGlossaryDialog = false
+                },
+                onDismissRequest = { showGlossaryDialog = false },
+            )
+        }
+
+        val apiKeySubtitle = if (apiKey.isBlank()) {
+            stringResource(MR.strings.pref_translation_cloud_api_key_not_set)
+        } else {
+            stringResource(MR.strings.pref_translation_cloud_api_key_configured, maskApiKey(apiKey))
+        }
+
+        val glossarySubtitle = if (parsedGlossaryCount == 0) {
+            stringResource(MR.strings.pref_translation_glossary_summary_empty)
+        } else {
+            stringResource(MR.strings.pref_translation_glossary_summary_count, parsedGlossaryCount)
+        }
+
+        val testConnectionSubtitle = when (val state = connectionTestState) {
+            ConnectionTestState.Idle -> stringResource(MR.strings.pref_translation_test_connection_idle)
+            ConnectionTestState.Testing -> stringResource(MR.strings.pref_translation_test_connection_testing)
+            is ConnectionTestState.Success -> stringResource(
+                MR.strings.pref_translation_test_connection_success,
+                state.result.latencyMs,
+                state.result.model,
+                state.result.translatedSample,
+            )
+            is ConnectionTestState.Failure -> stringResource(
+                MR.strings.pref_translation_test_connection_failed,
+                state.message,
+            )
+        }
+
+        return Preference.PreferenceGroup(
+            title = stringResource(MR.strings.pref_translation_category_cloud_api),
+            preferenceItems = listOf(
+                Preference.PreferenceItem.EditTextPreference(
+                    preference = translationPreferences.cloudBaseUrl,
+                    title = stringResource(MR.strings.pref_translation_cloud_base_url),
+                    onValueChanged = { candidate ->
+                        val valid = OpenAiCompatibleTranslator.buildCompletionsEndpoint(candidate) != null
+                        if (!valid) {
+                            context.toast(MR.strings.pref_translation_cloud_base_url_invalid)
+                        }
+                        valid
+                    },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_cloud_api_key),
+                    subtitle = apiKeySubtitle,
+                    onClick = { showApiKeyDialog = true },
+                ),
+                Preference.PreferenceItem.EditTextPreference(
+                    preference = translationPreferences.cloudModel,
+                    title = stringResource(MR.strings.pref_translation_cloud_model),
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_glossary),
+                    subtitle = glossarySubtitle,
+                    onClick = { showGlossaryDialog = true },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_test_connection),
+                    subtitle = testConnectionSubtitle,
+                    widget = if (connectionTestState is ConnectionTestState.Testing) {
+                        {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        if (connectionTestState is ConnectionTestState.Testing) return@TextPreference
+                        connectionTestState = ConnectionTestState.Testing
+                        scope.launch {
+                            val outcome = cloudTranslator.testConnection()
+                            connectionTestState = outcome.fold(
+                                onSuccess = { ConnectionTestState.Success(it) },
+                                onFailure = { error ->
+                                    ConnectionTestState.Failure(
+                                        error.message?.takeIf { it.isNotBlank() } ?: "Unknown error",
+                                    )
+                                },
+                            )
+                        }
+                    },
+                ),
+            ),
+        )
+    }
+
+    @Composable
+    private fun getStorageAndModelsGroup(
+        translationPreferences: TranslationPreferences,
+        translationCache: TranslationCache,
+    ): Preference.PreferenceGroup {
+        val context = LocalContext.current
+        val scope = rememberCoroutineScope()
+
+        val stats by remember(translationPreferences) {
+            translationPreferences.statsFlow()
+        }.collectAsState(initial = TranslationStats())
+
+        var cacheRefreshCounter by remember { mutableIntStateOf(0) }
+        val cacheReadableSize by produceState("", cacheRefreshCounter) {
+            value = translationCache.readableSize()
+        }
+
+        val modelsTitle = stringResource(MR.strings.pref_translation_models_card_title)
+
+        return Preference.PreferenceGroup(
+            title = stringResource(MR.strings.pref_translation_category_storage_models),
+            preferenceItems = listOf(
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_usage_stats),
+                    subtitle = stringResource(
+                        MR.strings.pref_translation_usage_stats_summary,
+                        stats.pagesTranslated,
+                        stats.cloudHits,
+                        stats.localFallbackHits,
+                        stats.promptTokens,
+                        stats.completionTokens,
+                    ),
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_reset_usage_stats),
+                    visible = stats.pagesTranslated > 0L || stats.totalTokens > 0L,
+                    onClick = {
+                        translationPreferences.resetStats()
+                        context.toast(MR.strings.pref_translation_usage_stats_reset_done)
+                    },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_clear_cache),
+                    subtitle = stringResource(MR.strings.used_cache, cacheReadableSize),
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val deletedCount = translationCache.clear()
+                                context.toast(
+                                    context.pluralStringResource(
+                                        MR.plurals.cache_deleted,
+                                        deletedCount,
+                                        deletedCount,
+                                    ),
+                                )
+                                cacheRefreshCounter++
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                logcat(LogPriority.ERROR, e)
+                                context.toast(MR.strings.cache_delete_error)
+                            }
+                        }
+                    },
+                ),
+                Preference.PreferenceItem.CustomPreference(
+                    title = modelsTitle,
+                ) {
+                    OnDeviceModelSlotsCard()
+                },
+            ),
+        )
+    }
+
+    private fun maskApiKey(key: String): String {
+        val trimmed = key.trim()
+        if (trimmed.length <= 8) return "••••••••"
+        return "${trimmed.take(3)}••••${trimmed.takeLast(4)}"
+    }
+
+    private sealed interface ConnectionTestState {
+        data object Idle : ConnectionTestState
+        data object Testing : ConnectionTestState
+        data class Success(val result: OpenAiCompatibleTranslator.TestConnectionResult) : ConnectionTestState
+        data class Failure(val message: String) : ConnectionTestState
+    }
+}
+
+@Composable
+private fun ApiKeyEditDialog(
+    initialKey: String,
+    onConfirm: (String) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    val textFieldState = rememberTextFieldState(initialKey)
+    var hideKey by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = { Text(stringResource(MR.strings.pref_translation_cloud_api_key)) },
+        text = {
+            OutlinedSecureTextField(
+                state = textFieldState,
+                modifier = Modifier.fillMaxWidth(),
+                trailingIcon = {
+                    IconButton(onClick = { hideKey = !hideKey }) {
+                        Icon(
+                            imageVector = if (hideKey) {
+                                MaterialSymbols.RoundedFilled.Visibility
+                            } else {
+                                MaterialSymbols.RoundedFilled.VisibilityOff
+                            },
+                            contentDescription = null,
+                        )
+                    }
+                },
+                textObfuscationMode = if (hideKey) {
+                    TextObfuscationMode.Hidden
+                } else {
+                    TextObfuscationMode.Visible
+                },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                ),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(textFieldState.text.toString()) }) {
+                Text(stringResource(MR.strings.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(stringResource(MR.strings.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun GlossaryEditDialog(
+    initialGlossary: String,
+    onConfirm: (String) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    val textFieldState = rememberTextFieldState(initialGlossary)
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = { Text(stringResource(MR.strings.pref_translation_glossary)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_glossary_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    state = textFieldState,
+                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 5, maxHeightInLines = 12),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(textFieldState.text.toString()) }) {
+                Text(stringResource(MR.strings.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(stringResource(MR.strings.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun OnDeviceModelSlotsCard() {
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = PrefsHorizontalPadding, vertical = PrefsVerticalPadding),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(MR.strings.pref_translation_models_card_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_model_m2_title),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = stringResource(MR.strings.pref_translation_model_m2_status),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            HorizontalDivider()
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_model_m3_title),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = stringResource(MR.strings.pref_translation_model_m3_status),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}

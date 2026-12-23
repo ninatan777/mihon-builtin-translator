@@ -1,0 +1,102 @@
+package mihon.feature.translation.di
+
+import android.content.Context
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.Provides
+import dev.zacsweers.metro.SingleIn
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.serialization.json.Json
+import mihon.core.metro.AppCoroutineScope
+import mihon.feature.translation.data.TranslationCache
+import mihon.feature.translation.data.TranslationCoordinator
+import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.translator.FallbackTranslator
+import mihon.feature.translation.data.translator.LocalFallbackTranslatorStub
+import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
+import mihon.feature.translation.domain.engine.ImageTypesetter
+import mihon.feature.translation.domain.engine.OcrEngine
+import mihon.feature.translation.domain.engine.TextDetector
+import mihon.feature.translation.domain.engine.TextTranslator
+import kotlin.time.Duration.Companion.seconds
+
+@BindingContainer
+object TranslationBindings {
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesTranslationCache(
+        context: Context,
+        json: Json,
+        @AppCoroutineScope scope: CoroutineScope,
+    ): TranslationCache {
+        return TranslationCache(
+            context = context,
+            json = json,
+            scope = scope,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesOpenAiCompatibleTranslator(
+        networkHelper: NetworkHelper,
+        json: Json,
+        preferences: TranslationPreferences,
+    ): OpenAiCompatibleTranslator {
+        val apiClient = networkHelper.client.newBuilder()
+            .apply { interceptors().removeAll { it is CloudflareInterceptor } }
+            .cache(null)
+            .readTimeout(60.seconds)
+            .build()
+        return OpenAiCompatibleTranslator(
+            client = apiClient,
+            json = json,
+            preferences = preferences,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesFallbackTranslator(
+        preferences: TranslationPreferences,
+        cloudTranslator: OpenAiCompatibleTranslator,
+        localTranslator: LocalFallbackTranslatorStub,
+    ): FallbackTranslator {
+        return FallbackTranslator(
+            preferences = preferences,
+            cloudTranslator = cloudTranslator,
+            localTranslator = localTranslator,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesTextTranslator(
+        fallbackTranslator: FallbackTranslator,
+    ): TextTranslator = fallbackTranslator
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesTranslationCoordinator(
+        textDetector: TextDetector,
+        ocrEngine: OcrEngine,
+        textTranslator: TextTranslator,
+        imageTypesetter: ImageTypesetter,
+        cache: TranslationCache,
+        preferences: TranslationPreferences,
+        @AppCoroutineScope appScope: CoroutineScope,
+    ): TranslationCoordinator {
+        return TranslationCoordinator(
+            textDetector = textDetector,
+            ocrEngine = ocrEngine,
+            textTranslator = textTranslator,
+            imageTypesetter = imageTypesetter,
+            cache = cache,
+            preferences = preferences,
+            parentScope = appScope,
+        )
+    }
+}

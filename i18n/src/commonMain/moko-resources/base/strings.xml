@@ -1109,4 +1109,72 @@
     <string name="donationCampaign.paragraph3">Regardless, Mihon will continue to be maintained by me and the volunteers, and it will stay open source.</string>
     <string name="donationCampaign.contactPlatform">Discord</string>
     <string name="donationCampaign.dismiss">Dismiss</string>
+
+    <!-- Real-time manga translation -->
+    <string name="pref_category_translation">Translation</string>
+    <string name="pref_translation_summary">Real-time manga translation, cloud API, glossary, cache</string>
+    <string name="pref_translation_enable_by_default">Enable translation by default</string>
+    <string name="pref_translation_enable_by_default_summary">Automatically translate chapters unless disabled for an entry</string>
+    <string name="pref_translation_auto_enable_ja">Auto-enable for Japanese sources</string>
+    <string name="pref_translation_auto_enable_ja_summary">Automatically enable translation when opening chapters from Japanese sources</string>
+    <string name="pref_translation_preload_pages">Preload pages ahead</string>
+    <string name="pref_translation_engine_mode">Translation engine mode</string>
+    <string name="pref_translation_engine_cloud_with_fallback">Cloud API with local fallback</string>
+    <string name="pref_translation_engine_cloud_only">Cloud API only</string>
+    <string name="pref_translation_engine_local_only">Local on-device model only</string>
+    <string name="pref_translation_style">Translation style</string>
+    <string name="pref_translation_style_natural">Natural manga dialogue</string>
+    <string name="pref_translation_style_mild_clean">Mild and family-friendly</string>
+    <string name="pref_translation_sfx_mode">Sound effects (SFX) handling</string>
+    <string name="pref_translation_sfx_translate_all">Translate all text and SFX</string>
+    <string name="pref_translation_sfx_speech_only">Speech bubbles only (keep original SFX)</string>
+    <string name="pref_translation_sfx_floating_outline">Floating stroked SFX (do not erase art)</string>
+    <string name="pref_translation_font_scale">Typesetting font scale</string>
+    <string name="pref_translation_category_cloud_api">Cloud API (OpenAI-compatible)</string>
+    <string name="pref_translation_cloud_base_url">API Base URL</string>
+    <string name="pref_translation_cloud_base_url_invalid">Enter a valid http:// or https:// URL</string>
+    <string name="pref_translation_cloud_api_key">API Key</string>
+    <string name="pref_translation_cloud_api_key_not_set">Not configured</string>
+    <string name="pref_translation_cloud_api_key_configured">Configured (%1$s)</string>
+    <string name="pref_translation_cloud_model">Model name</string>
+    <string name="pref_translation_glossary">Global glossary</string>
+    <string name="pref_translation_glossary_summary_empty">No terms configured (use source=target per line)</string>
+    <string name="pref_translation_glossary_summary_count">%1$d custom terms configured</string>
+    <string name="pref_translation_glossary_hint">Enter one term per line using source=target</string>
+    <string name="pref_translation_manga_glossary">Entry glossary</string>
+    <string name="pref_translation_manga_glossary_hint">Overrides global glossary for this entry (source=target per line). AI auto-extraction arrives in M4.</string>
+    <string name="pref_translation_test_connection">Test API connection</string>
+    <string name="pref_translation_test_connection_idle">Tap to send a sample request and measure latency</string>
+    <string name="pref_translation_test_connection_testing">Testing connection…</string>
+    <string name="pref_translation_test_connection_success">Connected (%1$d ms, %2$s): %3$s</string>
+    <string name="pref_translation_test_connection_failed">Connection failed: %1$s</string>
+    <string name="pref_translation_category_storage_models">Cache, usage and on-device models</string>
+    <string name="pref_translation_usage_stats">Translation usage</string>
+    <string name="pref_translation_usage_stats_summary">Pages: %1$d (Cloud: %2$d, Local: %3$d) • Tokens: %4$d in / %5$d out</string>
+    <string name="pref_translation_reset_usage_stats">Reset usage statistics</string>
+    <string name="pref_translation_usage_stats_reset_done">Translation usage statistics reset</string>
+    <string name="pref_translation_clear_cache">Clear translation cache</string>
+    <string name="pref_translation_models_card_title">On-device model slots</string>
+    <string name="pref_translation_model_m2_title">On-device Text Detector and Manga OCR (ONNX)</string>
+    <string name="pref_translation_model_m2_status">Milestone 2 slot — engine interface ready; ONNX model runtime pending</string>
+    <string name="pref_translation_model_m3_title">Local Fallback LLM — Sakura-1.5B (GGUF)</string>
+    <string name="pref_translation_model_m3_status">Milestone 3 slot — automatic fallback router ready; llama.cpp runtime pending</string>
+    <string name="action_translate">Translate</string>
+    <string name="action_retranslate_page">Retranslate page</string>
+    <string name="action_show_original_page">Show original</string>
+    <string name="action_show_translated_page">Show translated</string>
+    <string name="translation_enabled_toast">Real-time translation enabled</string>
+    <string name="translation_disabled_toast">Real-time translation disabled</string>
+    <string name="translation_status_queued">Queued…</string>
+    <string name="translation_status_detecting">Detecting text…</string>
+    <string name="translation_status_translating_cloud">Translating (Cloud)…</string>
+    <string name="translation_status_translating_local">Translating (Local)…</string>
+    <string name="translation_status_rendering">Typesetting…</string>
+    <string name="translation_status_ready_cloud">Translated • Cloud</string>
+    <string name="translation_status_ready_local">Translated • Local</string>
+    <string name="translation_status_showing_original">Original</string>
+    <string name="translation_status_no_text">No text</string>
+    <string name="translation_status_ocr_pending">OCR models pending</string>
+    <string name="translation_status_content_filtered">Content filtered</string>
+    <string name="translation_status_error">Translation error</string>
 </resources>

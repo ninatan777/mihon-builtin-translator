@@ -13,6 +13,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
@@ -100,7 +103,17 @@ class PagerPageHolder(
                             progressIndicator?.setProgress(value)
                         }
                     }
-                    Page.State.Ready -> setImage()
+                    Page.State.Ready -> {
+                        combine(
+                            viewer.activity.viewModel.state
+                                .map { it.translationEnabled }
+                                .distinctUntilChanged(),
+                            page.translationRevisionFlow,
+                        ) { enabled, revision -> enabled to revision }
+                            .collectLatest {
+                                setImage()
+                            }
+                    }
                     is Page.State.Error -> setError(state.error)
                 }
             }
@@ -140,7 +153,8 @@ class PagerPageHolder(
     private suspend fun setImage() {
         progressIndicator?.setProgress(0)
 
-        val streamFn = page.stream ?: return
+        val translationEnabled = viewer.activity.viewModel.state.value.translationEnabled
+        val streamFn = page.effectiveStream(translationEnabled) ?: return
 
         try {
             val buffer = withContext(Dispatchers.IO) { streamFn().use { Buffer().readFrom(it) } }

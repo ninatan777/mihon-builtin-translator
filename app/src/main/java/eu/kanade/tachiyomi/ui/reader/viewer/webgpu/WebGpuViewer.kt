@@ -59,6 +59,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
@@ -195,8 +196,8 @@ open class WebGpuViewer(
      * Must be called while holding lock.
      */
     private fun queueForDecode(page: ViewerReaderPage, prioritize: Boolean = false) {
-        // Already has a decoded image
-        if (page.isDecoded) return
+        // Already has a decoded image unless a translation update asked for an in-place swap
+        if (page.isDecoded && !page.needsRedecode) return
 
         when (page.state) {
             PageState.IDLE -> {
@@ -230,7 +231,7 @@ open class WebGpuViewer(
                             lock.wait()
                         }
                         val candidate = decodeQueue.removeLast()
-                        if (pageInCache(candidate) && !candidate.isDecoded) {
+                        if (pageInCache(candidate) && (!candidate.isDecoded || candidate.needsRedecode)) {
                             candidate.apply { state = PageState.DECODING }
                         } else {
                             if (pageInCache(candidate)) candidate.state = PageState.IDLE
@@ -251,11 +252,15 @@ open class WebGpuViewer(
                                 val oldImagePage = page.imagePage
                                 page.imagePage = ErrorPage(this@WebGpuViewer, page, e)
                                 page.preview = null
+                                page.needsRedecode = false
                                 page.state = PageState.IDLE
                                 cleanupImage(oldImagePage)
                                 page.imagePage.invalidate()
                             } else {
-                                if (pageInCache(page)) page.state = PageState.IDLE
+                                if (pageInCache(page)) {
+                                    page.needsRedecode = false
+                                    page.state = PageState.IDLE
+                                }
                             }
                         }
                     }
@@ -460,8 +465,11 @@ open class WebGpuViewer(
         pageCache.remove(pageKey(toRemove))
         decodeQueue.remove(toRemove)
         toRemove.state = PageState.IDLE
-        // Through the pin: a decode that swapped this page's image leaves its spread unguarded.
-        (toRemove as? ViewerReaderPage)?.spreadPage?.let(::cleanupImage)
+        (toRemove as? ViewerReaderPage)?.let { readerPage ->
+            readerPage.translationWatchJob?.cancel()
+            readerPage.translationWatchJob = null
+            readerPage.spreadPage?.let(::cleanupImage)
+        }
         cleanupImage(toRemove.imagePage)
         return true
     }
@@ -475,6 +483,13 @@ open class WebGpuViewer(
         return synchronized(lock) {
             findInCache(key) ?: ViewerReaderPage(page).also { newPage ->
                 pageCache[key] = newPage
+                newPage.translationWatchJob = scope.launch {
+                    page.translationRevisionFlow
+                        .drop(1)
+                        .collect {
+                            requestTranslationRedecode(newPage)
+                        }
+                }
                 val limit = cacheSize
                 while (pageCache.size > limit) {
                     if (!evictFarthestPage(referencePage ?: newPage, keep = newPage)) break
@@ -602,6 +617,11 @@ open class WebGpuViewer(
         /** Not counted by [isDecoded], and nor is the reader's chrome, which is always "decoded". */
         @Volatile
         internal var preview: ImagePage? = null
+
+        @Volatile
+        internal var needsRedecode = false
+
+        internal var translationWatchJob: Job? = null
 
         override val isDecoded
             get() = imagePage.let {
@@ -872,6 +892,38 @@ open class WebGpuViewer(
                 onPageSettingsChanged()
             }
         }
+        scope.launch {
+            activity.viewModel.state
+                .map { it.translationEnabled }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    requestTranslationRedecodeAll()
+                }
+        }
+    }
+
+    private fun requestTranslationRedecode(page: ViewerReaderPage) {
+        synchronized(lock) {
+            if (!pageInCache(page) || page.page.status != Page.State.Ready || page.streaming) return
+            page.needsRedecode = true
+            val isPriority = currentPage === page ||
+                (currentPage as? ViewerReaderPage)?.let { spreadPartner(it) === page } == true
+            queueForDecode(page, prioritize = isPriority)
+        }
+    }
+
+    private fun requestTranslationRedecodeAll() {
+        synchronized(lock) {
+            val cachedReaderPages = pageCache.values.filterIsInstance<ViewerReaderPage>()
+            for (readerPage in cachedReaderPages) {
+                if (readerPage.page.status != Page.State.Ready || readerPage.streaming) continue
+                readerPage.needsRedecode = true
+                val isPriority = currentPage === readerPage ||
+                    (currentPage as? ViewerReaderPage)?.let { spreadPartner(it) === readerPage } == true
+                queueForDecode(readerPage, prioritize = isPriority)
+            }
+        }
     }
 
     /**
@@ -938,7 +990,11 @@ open class WebGpuViewer(
             watchJobs.clear()
             pageCache.values.forEach {
                 it.state = PageState.IDLE
-                (it as? ViewerReaderPage)?.spreadPage?.let(::cleanupImage)
+                (it as? ViewerReaderPage)?.let { readerPage ->
+                    readerPage.translationWatchJob?.cancel()
+                    readerPage.translationWatchJob = null
+                    readerPage.spreadPage?.let(::cleanupImage)
+                }
                 cleanupImage(it.imagePage)
             }
             pageCache.clear()
@@ -1241,14 +1297,20 @@ open class WebGpuViewer(
             return
         }
 
-        val stream = page.page.stream?.invoke() ?: run {
-            synchronized(lock) { if (pageInCache(page)) page.state = PageState.IDLE }
+        val translationEnabled = activity.viewModel.state.value.translationEnabled
+        val stream = page.page.effectiveStream(translationEnabled)?.invoke() ?: run {
+            synchronized(lock) {
+                if (pageInCache(page)) {
+                    page.needsRedecode = false
+                    page.state = PageState.IDLE
+                }
+            }
             return
         }
 
         stream.use { input ->
             synchronized(lock) {
-                if (!pageInCache(page) || page.isDecoded || page.streaming) {
+                if (!pageInCache(page) || (page.isDecoded && !page.needsRedecode) || page.streaming) {
                     if (pageInCache(page)) page.state = PageState.IDLE
                     return
                 }
@@ -1566,21 +1628,53 @@ open class WebGpuViewer(
                         it.invalidate()
                     }
 
-                    // A new page in the placeholder's place.
-                    !page.isDecoded && !page.imagePage.destroyed -> {
+                    // A new page in the placeholder's place, or an in-place translation hot-swap.
+                    (!page.isDecoded || page.needsRedecode) && !page.imagePage.destroyed -> {
+                        page.needsRedecode = false
                         val imagePage = ImagePage.ImageSingle(firstImage)
                         orphan = null
                         val old = page.imagePage
+                        val prevDecodedSingle = (old as? ImagePage.ImageSingle)
+                            ?.takeIf {
+                                it !is ImagePage.Compose && it !== page.preview && it.isDecoded && !it.destroyed
+                            }
+                        val preserveTransform = prevDecodedSingle != null && !prevDecodedSingle.atHome
+                        val prevX = prevDecodedSingle?.x ?: 0f
+                        val prevY = prevDecodedSingle?.y ?: 0f
+                        val prevScale = prevDecodedSingle?.scale ?: 1f
+
                         // A failed stream's preview is already showing.
                         val fromPreview = old === page.preview
                         page.imagePage = imagePage
                         page.preview = null
+                        page.spreadPage?.let(::cleanupImage)
+                        page.spreadPage = null
+                        for (cached in pageCache.values) {
+                            if (cached is ViewerReaderPage) {
+                                val cachedSpread = cached.spreadPage
+                                if (cachedSpread != null && (cachedSpread.left === old || cachedSpread.right === old)) {
+                                    cleanupImage(cachedSpread)
+                                    cached.spreadPage = null
+                                }
+                            }
+                        }
                         cleanupImage(old)
                         // Fade up from the placeholder's colour, if that placeholder was on screen -
                         // one that decoded out of view has nothing left to fade from.
-                        if (old.isOnScreen && !fromPreview) imagePage.fadeIn()
+                        if (old.isOnScreen && !fromPreview && prevDecodedSingle == null) imagePage.fadeIn()
                         if (!isDualPageMode() && !applyWideZoomIfNeeded(imagePage)) {
                             applyFitModeAnchor(imagePage)
+                        }
+                        if (preserveTransform) {
+                            val clampedScale = prevScale.coerceIn(
+                                imagePage.minScale.coerceAtLeast(0.01f),
+                                imagePage.maxScale,
+                            )
+                            imagePage.setPos(
+                                prevX.coerceIn(imagePage.minX(clampedScale), imagePage.maxX(clampedScale)),
+                                prevY.coerceIn(imagePage.minY(clampedScale), imagePage.maxY(clampedScale)),
+                                clampedScale,
+                            )
                         }
                         imagePage
                     }

@@ -1,0 +1,230 @@
+package mihon.feature.translation.data.translator
+
+import io.kotest.matchers.collections.shouldContain
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.types.shouldBeInstanceOf
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.domain.model.TextBlock
+import mihon.feature.translation.domain.model.TranslationBatchResult
+import mihon.feature.translation.domain.model.TranslationContext
+import mihon.feature.translation.domain.model.TranslationFailure
+import mihon.feature.translation.domain.model.TranslationStyle
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.jupiter.api.Test
+import tachiyomi.core.common.preference.InMemoryPreferenceStore
+import java.net.SocketTimeoutException
+
+class OpenAiCompatibleTranslatorTest {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
+
+    private fun createPreferences(
+        apiKey: String = "sk-test-123456",
+        baseUrl: String = "https://api.deepseek.com/v1",
+        model: String = "deepseek-chat",
+    ): TranslationPreferences {
+        return TranslationPreferences(InMemoryPreferenceStore()).apply {
+            cloudApiKey.set(apiKey)
+            cloudBaseUrl.set(baseUrl)
+            cloudModel.set(model)
+        }
+    }
+
+    private fun translatorWithInterceptor(
+        preferences: TranslationPreferences = createPreferences(),
+        handler: (Request) -> Response,
+    ): OpenAiCompatibleTranslator {
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain -> handler(chain.request()) })
+            .build()
+        return OpenAiCompatibleTranslator(client, json, preferences)
+    }
+
+    private fun jsonResponse(request: Request, code: Int, body: String): Response {
+        return Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message("HTTP $code")
+            .body(body.toResponseBody("application/json".toMediaType()))
+            .build()
+    }
+
+    private fun sampleBlocks() = listOf(
+        TextBlock(1, 10f, 10f, 90f, 200f, isVertical = true, originalText = "おはよう、先輩！"),
+        TextBlock(2, 120f, 30f, 200f, 210f, isVertical = true, originalText = "今日もいい天気だね。"),
+    )
+
+    @Test
+    fun `batches blocks with title glossary and prior context and strips markdown fences`() = runTest {
+        var capturedUrl = ""
+        var capturedAuth = ""
+        var capturedBody = ""
+
+        val translator = translatorWithInterceptor { request ->
+            capturedUrl = request.url.toString()
+            capturedAuth = request.header("Authorization").orEmpty()
+            val buffer = Buffer()
+            request.body?.writeTo(buffer)
+            capturedBody = buffer.readUtf8()
+
+            val body = """
+                {
+                  "model": "deepseek-chat",
+                  "choices": [
+                    {
+                      "finish_reason": "stop",
+                      "message": {
+                        "role": "assistant",
+                        "content": "```json\n{\"translations\":[{\"id\":1,\"text\":\"早上好，学长！\"},{\"id\":2,\"text\":\"今天天气真好呢。\"}]}\n```"
+                      }
+                    }
+                  ],
+                  "usage": {
+                    "prompt_tokens": 142,
+                    "completion_tokens": 38
+                  }
+                }
+            """.trimIndent()
+            jsonResponse(request, 200, body)
+        }
+
+        val context = TranslationContext(
+            mangaTitle = "青春漫画",
+            style = TranslationStyle.NATURAL,
+            glossary = mapOf("先輩" to "学长"),
+            previousPagesContext = listOf("昨日遅かったね => 昨天很晚呢"),
+        )
+
+        val result = translator.translatePage(sampleBlocks(), context)
+
+        capturedUrl shouldBe "https://api.deepseek.com/v1/chat/completions"
+        capturedAuth shouldBe "Bearer sk-test-123456"
+        capturedBody shouldContain "青春漫画"
+        capturedBody shouldContain "先輩"
+        capturedBody shouldContain "previous_pages_context"
+
+        val success = result.shouldBeInstanceOf<TranslationBatchResult.Success>()
+        success.translations[1] shouldBe "早上好，学长！"
+        success.translations[2] shouldBe "今天天气真好呢。"
+        success.engineUsed shouldBe "deepseek-chat"
+        success.isLocalFallback shouldBe false
+        success.promptTokens shouldBe 142L
+        success.completionTokens shouldBe 38L
+    }
+
+    @Test
+    fun `returns AuthError when API key is blank or provider returns 401 or 403`() = runTest {
+        val noKeyTranslator = translatorWithInterceptor(createPreferences(apiKey = "  ")) { request ->
+            jsonResponse(request, 200, "{}")
+        }
+        noKeyTranslator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.AuthError>()
+
+        for (status in listOf(401, 403)) {
+            val translator = translatorWithInterceptor { request ->
+                jsonResponse(request, status, """{"error":{"message":"Invalid API key"}}""")
+            }
+            val failure = translator.translatePage(sampleBlocks(), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            failure.error.shouldBeInstanceOf<TranslationFailure.AuthError>()
+        }
+    }
+
+    @Test
+    fun `classifies 429 as RateLimited`() = runTest {
+        val translator = translatorWithInterceptor { request ->
+            jsonResponse(request, 429, """{"error":{"message":"Too many requests"}}""")
+        }
+
+        val failure = translator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+        failure.error.shouldBeInstanceOf<TranslationFailure.RateLimited>()
+    }
+
+    @Test
+    fun `classifies 400 content risk finish_reason content_filter and refusal as ContentFiltered`() = runTest {
+        val http400Risk = translatorWithInterceptor { request ->
+            jsonResponse(request, 400, """{"error":{"message":"Content Exists Risk"}}""")
+        }
+        http400Risk.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.ContentFiltered>()
+
+        val finishFiltered = translatorWithInterceptor { request ->
+            jsonResponse(
+                request,
+                200,
+                """{"choices":[{"finish_reason":"content_filter","message":{"role":"assistant","content":""}}]}""",
+            )
+        }
+        finishFiltered.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.ContentFiltered>()
+
+        val refusalTranslator = translatorWithInterceptor { request ->
+            jsonResponse(
+                request,
+                200,
+                """{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"I'm sorry, I cannot translate this passage."}}]}""",
+            )
+        }
+        refusalTranslator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.ContentFiltered>()
+    }
+
+    @Test
+    fun `classifies malformed non-refusal JSON as ParseError and timeout as NetworkError`() = runTest {
+        val badJsonTranslator = translatorWithInterceptor { request ->
+            jsonResponse(
+                request,
+                200,
+                """{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{not_valid_json"}}]}""",
+            )
+        }
+        badJsonTranslator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.ParseError>()
+
+        val timeoutTranslator = translatorWithInterceptor {
+            throw SocketTimeoutException("Read timed out")
+        }
+        timeoutTranslator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.NetworkError>()
+    }
+
+    @Test
+    fun `testConnection returns latency and sample output`() = runTest {
+        val translator = translatorWithInterceptor { request ->
+            jsonResponse(
+                request,
+                200,
+                """{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"你好，世界！\"}]}"}}]}""",
+            )
+        }
+
+        val outcome = translator.testConnection()
+        outcome.isSuccess shouldBe true
+        val res = outcome.getOrThrow()
+        res.translatedSample shouldBe "你好，世界！"
+        res.model shouldBe "deepseek-chat"
+        (res.latencyMs >= 1L) shouldBe true
+        listOf(res.model) shouldContain "deepseek-chat"
+    }
+}

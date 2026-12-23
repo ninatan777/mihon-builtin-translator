@@ -43,6 +43,11 @@ import mihon.core.metro.IsDebugBuild
 import mihon.data.cache.ChapterCache
 import mihon.domain.extension.interactor.GetExtensionStoreCountAsFlow
 import mihon.domain.extension.repository.ExtensionStoreRepository
+import mihon.feature.translation.data.TranslationCache
+import mihon.feature.translation.data.TranslationCoordinator
+import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
+import mihon.feature.translation.di.TranslationBindings
 import nl.adaptivity.xmlutil.serialization.XML
 import tachiyomi.domain.backup.service.BackupPreferences
 import tachiyomi.domain.category.interactor.GetCategories
@@ -57,7 +62,7 @@ import tachiyomi.domain.track.interactor.UpsertTrack
 
 @DependencyGraph(
     scope = AppScope::class,
-    bindingContainers = [AppBindings::class],
+    bindingContainers = [AppBindings::class, TranslationBindings::class],
 )
 interface AppGraph : ViewModelGraph {
     fun inject(app: App)
@@ -89,6 +94,7 @@ interface AppGraph : ViewModelGraph {
     val privacyPreferences: PrivacyPreferences
     val securityPreferences: SecurityPreferences
     val downloadPreferences: DownloadPreferences
+    val translationPreferences: TranslationPreferences
 
     val crashLogUtil: CrashLogUtil
 
@@ -105,6 +111,9 @@ interface AppGraph : ViewModelGraph {
     val chapterCache: ChapterCache
     val coverCache: CoverCache
     val downloadCache: DownloadCache
+    val translationCache: TranslationCache
+    val translationCoordinator: TranslationCoordinator
+    val openAiCompatibleTranslator: OpenAiCompatibleTranslator
 
     val json: Json
     val protoBuf: ProtoBuf

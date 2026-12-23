@@ -15,22 +15,39 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -126,6 +143,7 @@ import kotlinx.coroutines.launch
 import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.core.metro.metroGraph
+import mihon.feature.translation.domain.model.TranslationStatus
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.pluralStringResource
 import tachiyomi.core.common.i18n.stringResource
@@ -133,6 +151,7 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.util.collectAsState
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class ReaderActivity : BaseActivity() {
@@ -308,6 +327,30 @@ class ReaderActivity : BaseActivity() {
 
                 ReaderNavigationOverlay(state = navigationOverlayState)
 
+                if (state.translationEnabled) {
+                    ReaderTranslationStatusPill(
+                        status = state.currentPageTranslationStatus,
+                        showingOriginal = state.currentPageShowingOriginal,
+                        hasTranslatedImage = state.currentPageHasTranslation,
+                        currentPage = state.currentPage,
+                        menuVisible = state.menuVisible,
+                        onClick = {
+                            if (state.currentPageHasTranslation) {
+                                viewModel.toggleShowOriginalForCurrentPage()
+                            } else if (state.currentPageTranslationStatus is TranslationStatus.Error) {
+                                viewModel.retranslateCurrentPage()
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .padding(
+                                top = if (state.menuVisible) 68.dp else 10.dp,
+                                end = 12.dp,
+                            ),
+                    )
+                }
+
                 AppBars(state = state)
             }
 
@@ -360,6 +403,7 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
                 is ReaderViewModel.Dialog.PageActions -> {
+                    val targetPage = dialog.page.translationTarget
                     ReaderPageActionsDialog(
                         onDismissRequest = onDismissRequest,
                         onSetAsCover = viewModel::setAsCover,
@@ -372,6 +416,22 @@ class ReaderActivity : BaseActivity() {
                                 requestStoragePermission.launch(LEGACY_STORAGE_PERMISSION)
                             }
                         },
+                        translationEnabled = state.translationEnabled,
+                        showingOriginal = targetPage.showOriginalOverride,
+                        hasTranslatedImage = targetPage.translatedStream != null,
+                        onToggleShowOriginal = { viewModel.toggleShowOriginal(dialog.page) },
+                        onRetranslate = { viewModel.retranslatePage(dialog.page) },
+                        onEditMangaGlossary = viewModel::openMangaGlossaryDialog,
+                    )
+                }
+                is ReaderViewModel.Dialog.MangaGlossary -> {
+                    MangaGlossaryDialog(
+                        initialGlossary = remember { viewModel.getMangaGlossaryRaw() },
+                        onConfirm = { raw ->
+                            viewModel.saveMangaGlossary(raw)
+                            onDismissRequest()
+                        },
+                        onDismissRequest = onDismissRequest,
                     )
                 }
                 null -> {}
@@ -749,6 +809,14 @@ class ReaderActivity : BaseActivity() {
                 menuToggleToast?.cancel()
                 menuToggleToast = toast(if (enabled) MR.strings.on else MR.strings.off)
             },
+            translationEnabled = state.translationEnabled,
+            onClickTranslation = {
+                val enabled = viewModel.toggleTranslation()
+                menuToggleToast?.cancel()
+                menuToggleToast = toast(
+                    if (enabled) MR.strings.translation_enabled_toast else MR.strings.translation_disabled_toast,
+                )
+            },
             onClickSettings = viewModel::openSettingsDialog,
         )
     }
@@ -1047,6 +1115,160 @@ private fun viewerColorFilter(grayscale: Boolean, invertedColors: Boolean): Colo
         matrix *= ColorMatrix().apply { setToSaturation(0f) }
     }
     return ColorFilter.colorMatrix(matrix)
+}
+
+@Composable
+private fun ReaderTranslationStatusPill(
+    status: TranslationStatus,
+    showingOriginal: Boolean,
+    hasTranslatedImage: Boolean,
+    currentPage: Int,
+    menuVisible: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val autoFades = status is TranslationStatus.Ready || status is TranslationStatus.NoText
+    var fadedOut by remember(currentPage, status, showingOriginal) { mutableStateOf(false) }
+
+    LaunchedEffect(currentPage, status, showingOriginal, menuVisible) {
+        if (autoFades && !menuVisible) {
+            fadedOut = false
+            delay(2500.milliseconds)
+            fadedOut = true
+        } else if (menuVisible && autoFades) {
+            fadedOut = false
+        }
+    }
+
+    val visible = status !is TranslationStatus.Idle && (!autoFades || !fadedOut)
+    val isBusy = status is TranslationStatus.Queued ||
+        status is TranslationStatus.Detecting ||
+        status is TranslationStatus.Translating ||
+        status is TranslationStatus.Rendering
+
+    val label = when (status) {
+        TranslationStatus.Idle -> ""
+        TranslationStatus.Queued -> tachiyomi.presentation.core.i18n.stringResource(
+            MR.strings.translation_status_queued,
+        )
+        TranslationStatus.Detecting -> tachiyomi.presentation.core.i18n.stringResource(
+            MR.strings.translation_status_detecting,
+        )
+        is TranslationStatus.Translating -> tachiyomi.presentation.core.i18n.stringResource(
+            if (status.isLocalFallback) {
+                MR.strings.translation_status_translating_local
+            } else {
+                MR.strings.translation_status_translating_cloud
+            },
+        )
+        TranslationStatus.Rendering -> tachiyomi.presentation.core.i18n.stringResource(
+            MR.strings.translation_status_rendering,
+        )
+        TranslationStatus.NoText -> tachiyomi.presentation.core.i18n.stringResource(
+            MR.strings.translation_status_no_text,
+        )
+        is TranslationStatus.Ready -> tachiyomi.presentation.core.i18n.stringResource(
+            when {
+                showingOriginal -> MR.strings.translation_status_showing_original
+                status.isLocalFallback -> MR.strings.translation_status_ready_local
+                else -> MR.strings.translation_status_ready_cloud
+            },
+        )
+        is TranslationStatus.Unavailable -> tachiyomi.presentation.core.i18n.stringResource(
+            MR.strings.translation_status_ocr_pending,
+        )
+        is TranslationStatus.Error -> tachiyomi.presentation.core.i18n.stringResource(
+            if (status.isContentFiltered) {
+                MR.strings.translation_status_content_filtered
+            } else {
+                MR.strings.translation_status_error
+            },
+        )
+    }
+
+    val containerColor = when (status) {
+        is TranslationStatus.Error -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
+        else -> MaterialTheme.colorScheme.surfaceColorAtElevation(4.dp).copy(alpha = 0.86f)
+    }
+    val contentColor = when (status) {
+        is TranslationStatus.Error -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val clickable = hasTranslatedImage || status is TranslationStatus.Error
+
+    AnimatedVisibility(
+        visible = visible && label.isNotEmpty(),
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = containerColor,
+            contentColor = contentColor,
+            tonalElevation = 4.dp,
+            modifier = if (clickable) Modifier.clickable(onClick = onClick) else Modifier,
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.8.dp,
+                        color = contentColor,
+                    )
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MangaGlossaryDialog(
+    initialGlossary: String,
+    onConfirm: (String) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    val textFieldState = rememberTextFieldState(initialGlossary)
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = {
+            Text(tachiyomi.presentation.core.i18n.stringResource(MR.strings.pref_translation_manga_glossary))
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = tachiyomi.presentation.core.i18n.stringResource(
+                        MR.strings.pref_translation_manga_glossary_hint,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    state = textFieldState,
+                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 4, maxHeightInLines = 10),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(textFieldState.text.toString()) }) {
+                Text(tachiyomi.presentation.core.i18n.stringResource(MR.strings.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(tachiyomi.presentation.core.i18n.stringResource(MR.strings.action_cancel))
+            }
+        },
+    )
 }
 
 private const val NANOS_PER_SECOND = 1_000_000_000f

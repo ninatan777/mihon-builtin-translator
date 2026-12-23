@@ -1,0 +1,252 @@
+package mihon.feature.translation.data.vision
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import androidx.core.graphics.get
+import androidx.core.graphics.withRotation
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import mihon.feature.translation.data.vision.TypesetterLayout.BackingStyle
+import mihon.feature.translation.data.vision.TypesetterLayout.TextLayoutPlan
+import mihon.feature.translation.domain.engine.ImageTypesetter
+import mihon.feature.translation.domain.model.SfxTranslationMode
+import mihon.feature.translation.domain.model.TextBlock
+import kotlin.math.max
+import kotlin.math.min
+
+@Inject
+@SingleIn(AppScope::class)
+@ContributesBinding(AppScope::class)
+class CanvasTypesetter : ImageTypesetter {
+
+    override suspend fun render(
+        original: Bitmap,
+        blocks: List<TextBlock>,
+        fontScale: Float,
+        sfxMode: SfxTranslationMode,
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val output = original.copy(Bitmap.Config.ARGB_8888, true)
+            ?: return@withContext original
+        val renderable = blocks.filter { TypesetterLayout.shouldRenderBlock(it, sfxMode) }
+        if (renderable.isEmpty()) {
+            return@withContext output
+        }
+
+        val canvas = Canvas(output)
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(fillPaint).apply {
+            style = Paint.Style.STROKE
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        val backingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+
+        val imageWidth = output.width
+        val imageHeight = output.height
+
+        for (block in renderable) {
+            val rect = clampBlockRect(block, imageWidth, imageHeight) ?: continue
+            val borderPixels = sampleBorderRing(output, rect)
+            val sample = TypesetterLayout.analyzeBorderPixels(
+                pixels = borderPixels,
+                explicitBackgroundColor = block.backgroundColor,
+                explicitTextColor = block.textColor,
+            )
+            val backingStyle = TypesetterLayout.resolveBackingStyle(block, sample, sfxMode)
+
+            drawBacking(canvas, rect, sample, backingStyle, backingPaint)
+
+            val vertical = TypesetterLayout.shouldUseVerticalLayout(block)
+            val plan = TypesetterLayout.computeOptimalLayout(
+                text = block.translatedText,
+                boxWidth = rect.width(),
+                boxHeight = rect.height(),
+                vertical = vertical,
+                fontScale = fontScale,
+                measureTextWidth = { str, sizePx ->
+                    fillPaint.textSize = sizePx
+                    fillPaint.measureText(str)
+                },
+            )
+
+            val needsStroke = backingStyle != BackingStyle.SOLID_BUBBLE
+            drawTextPlan(
+                canvas = canvas,
+                rect = rect,
+                plan = plan,
+                textColor = sample.textColor,
+                strokeColor = sample.dominantColor,
+                drawStroke = needsStroke,
+                fillPaint = fillPaint,
+                strokePaint = strokePaint,
+            )
+        }
+
+        output
+    }
+
+    private fun clampBlockRect(block: TextBlock, imageWidth: Int, imageHeight: Int): RectF? {
+        val left = block.left.coerceIn(0f, imageWidth.toFloat())
+        val top = block.top.coerceIn(0f, imageHeight.toFloat())
+        val right = block.right.coerceIn(0f, imageWidth.toFloat())
+        val bottom = block.bottom.coerceIn(0f, imageHeight.toFloat())
+        if (right - left < 4f || bottom - top < 4f) return null
+        return RectF(left, top, right, bottom)
+    }
+
+    private fun sampleBorderRing(bitmap: Bitmap, rect: RectF): IntArray {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return IntArray(0)
+
+        val margin = max(2, (min(rect.width(), rect.height()) * 0.05f).toInt())
+        val x0 = (rect.left.toInt() - margin).coerceIn(0, width - 1)
+        val y0 = (rect.top.toInt() - margin).coerceIn(0, height - 1)
+        val x1 = (rect.right.toInt() + margin).coerceIn(0, width - 1)
+        val y1 = (rect.bottom.toInt() + margin).coerceIn(0, height - 1)
+
+        val stepX = max(1, (x1 - x0) / 16)
+        val stepY = max(1, (y1 - y0) / 16)
+        val samples = ArrayList<Int>(72)
+
+        var x = x0
+        while (x <= x1) {
+            samples.add(bitmap[x, y0])
+            samples.add(bitmap[x, y1])
+            x += stepX
+        }
+        var y = y0 + stepY
+        while (y < y1) {
+            samples.add(bitmap[x0, y])
+            samples.add(bitmap[x1, y])
+            y += stepY
+        }
+
+        return samples.toIntArray()
+    }
+
+    private fun drawBacking(
+        canvas: Canvas,
+        rect: RectF,
+        sample: TypesetterLayout.BackgroundSample,
+        backingStyle: BackingStyle,
+        backingPaint: Paint,
+    ) {
+        if (backingStyle == BackingStyle.FLOATING_STROKE_ONLY) return
+
+        val pad = min(rect.width(), rect.height()) * 0.06f
+        val padded = RectF(
+            (rect.left - pad).coerceAtLeast(0f),
+            (rect.top - pad).coerceAtLeast(0f),
+            (rect.right + pad).coerceAtMost(canvas.width.toFloat()),
+            (rect.bottom + pad).coerceAtMost(canvas.height.toFloat()),
+        )
+
+        when (backingStyle) {
+            BackingStyle.SOLID_BUBBLE -> {
+                backingPaint.color = sample.dominantColor
+                val aspect = padded.width() / padded.height().coerceAtLeast(1f)
+                if (aspect in 0.65f..1.5f) {
+                    val cornerRadius = min(padded.width(), padded.height()) * 0.28f
+                    canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
+                } else {
+                    val cornerRadius = min(padded.width(), padded.height()) * 0.22f
+                    canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
+                }
+            }
+            BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE -> {
+                backingPaint.color = TypesetterLayout.withAlpha(sample.dominantColor, 185)
+                val cornerRadius = min(padded.width(), padded.height()) * 0.18f
+                canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
+            }
+            BackingStyle.FLOATING_STROKE_ONLY -> Unit
+        }
+    }
+
+    private fun drawTextPlan(
+        canvas: Canvas,
+        rect: RectF,
+        plan: TextLayoutPlan,
+        textColor: Int,
+        strokeColor: Int,
+        drawStroke: Boolean,
+        fillPaint: Paint,
+        strokePaint: Paint,
+    ) {
+        fillPaint.textSize = plan.fontSizePx
+        fillPaint.color = textColor
+        strokePaint.textSize = plan.fontSizePx
+        strokePaint.color = strokeColor
+        strokePaint.strokeWidth = max(2.5f, plan.fontSizePx * 0.18f)
+
+        val metrics = fillPaint.fontMetrics
+        val glyphCenterOffsetY = -(metrics.ascent + metrics.descent) * 0.5f
+
+        when (plan) {
+            is TextLayoutPlan.Vertical -> {
+                fillPaint.textAlign = Paint.Align.CENTER
+                strokePaint.textAlign = Paint.Align.CENTER
+
+                val totalWidth = plan.totalWidthPx
+                val startRightCenterX = rect.centerX() + (totalWidth * 0.5f) - (plan.columnSpacingPx * 0.5f)
+
+                for ((colIndex, column) in plan.columns.withIndex()) {
+                    if (column.isEmpty()) continue
+                    val colCenterX = startRightCenterX - colIndex * plan.columnSpacingPx
+                    val colHeight = column.size * plan.cellHeightPx
+                    val startCellCenterY = rect.centerY() - (colHeight * 0.5f) + (plan.cellHeightPx * 0.5f)
+
+                    for ((rowIndex, glyph) in column.withIndex()) {
+                        val cx = colCenterX + glyph.offsetXFraction * plan.fontSizePx
+                        val cy = startCellCenterY + rowIndex * plan.cellHeightPx +
+                            glyph.offsetYFraction * plan.fontSizePx
+                        val str = glyph.char.toString()
+
+                        if (glyph.rotateDegrees != 0f) {
+                            canvas.withRotation(glyph.rotateDegrees, cx, cy) {
+                                if (drawStroke) {
+                                    drawText(str, cx, cy + glyphCenterOffsetY, strokePaint)
+                                }
+                                drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
+                            }
+                        } else {
+                            if (drawStroke) {
+                                canvas.drawText(str, cx, cy + glyphCenterOffsetY, strokePaint)
+                            }
+                            canvas.drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
+                        }
+                    }
+                }
+            }
+            is TextLayoutPlan.Horizontal -> {
+                fillPaint.textAlign = Paint.Align.CENTER
+                strokePaint.textAlign = Paint.Align.CENTER
+
+                val totalHeight = plan.totalHeightPx
+                val centerX = rect.centerX()
+                val startLineCenterY = rect.centerY() - (totalHeight * 0.5f) + (plan.lineHeightPx * 0.5f)
+
+                for ((lineIndex, line) in plan.lines.withIndex()) {
+                    if (line.isEmpty()) continue
+                    val baselineY = startLineCenterY + lineIndex * plan.lineHeightPx + glyphCenterOffsetY
+                    if (drawStroke) {
+                        canvas.drawText(line, centerX, baselineY, strokePaint)
+                    }
+                    canvas.drawText(line, centerX, baselineY, fillPaint)
+                }
+            }
+        }
+    }
+}
