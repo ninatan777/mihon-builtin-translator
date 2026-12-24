@@ -28,6 +28,39 @@ internal object SfxTextClassifier {
         'っ', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'ゎ',
     )
 
+    private val SMALL_HIRAGANA_VOWELS = setOf('ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ')
+
+    private val FULL_HIRAGANA_VOWELS = setOf('あ', 'い', 'う', 'え', 'お')
+
+    private val VOCAL_BREATH_STARTERS = setOf(
+        'あ', 'い', 'う', 'え', 'お', 'ん',
+        'は', 'ひ', 'ふ', 'へ', 'ほ',
+        'く', 'ち',
+        'ぎ', 'ぐ', 'げ',
+        'ぜ', 'ぞ',
+        'ぷ', 'ぺ', 'ぴ',
+    )
+
+    private val STRIPPABLE_VOCAL_SYMBOLS = setOf(
+        'ー', '〜', '～', '~', '—', '―', '–', '-',
+        '…', '‥', '⋯', '.', '．', '・',
+        '！', '？', '!', '?', '、', '。', '，', '：', '；', ':', ';',
+        '♡', '♥', '❤', '♪', '♫', '☆', '★', '※', '＊', '*',
+        '「', '」', '『', '』', '（', '）', '(', ')',
+        '【', '】', '［', '］', '[', ']', '《', '》', '〈', '〉', '〔', '〕',
+        '゛', '゜', '\u3099', '\u309A',
+    )
+
+    private val REAL_WORD_EXCLUSIONS = setOf(
+        "いい", "いえ", "うえ", "あい", "あう", "おう", "えい",
+        "はい", "へい", "ほう", "ふう", "おい", "なに", "だれ",
+        "うそ", "いや", "だめ", "ねえ", "もう", "まだ", "いま",
+        "ここ", "そこ", "あれ", "これ", "それ", "ただ", "きて",
+        "みて", "まて", "すき", "やだ", "うん", "へん", "ほん",
+        "ぱん", "ぺん", "ぴん", "そろそろ", "なかなか", "もともと",
+        "いろいろ", "それぞれ", "まあまあ", "だんだん", "ぜんぜん",
+    )
+
     data class ClassificationResult(
         val blocks: List<TextBlock>,
         val bubbleDialogueCount: Int,
@@ -163,6 +196,144 @@ internal object SfxTextClassifier {
 
     private fun isKatakanaStemChar(ch: Char): Boolean {
         return ch in '\u30A1'..'\u30FA' && ch != 'ッ'
+    }
+
+    /**
+     * Identifies single-character or repeated kana vocalizations / exclamations / panting
+     * (e.g. `んっ`, `うっ`, `うううう`, `ウウウウ`, `はぁはぁ`, `ふぅふぅ`, `あっ！`) across both bubbled
+     * and free-floating text so original manga lettering can be kept intact without consuming LLM tokens.
+     */
+    fun isShortVocalizationOrRepeatedSound(text: String): Boolean {
+        if (text.isBlank()) return false
+
+        val rawHiraganaBuilder = StringBuilder(text.length)
+        for (ch in text) {
+            if (ch.isWhitespace() || ch == '\u3000' || ch in STRIPPABLE_VOCAL_SYMBOLS) {
+                continue
+            }
+            if (isCjkIdeograph(ch) || isLatinOrDigit(ch)) {
+                return false
+            }
+            val hiragana = toHiraganaOrNull(ch) ?: return false
+            rawHiraganaBuilder.append(hiragana)
+        }
+
+        if (rawHiraganaBuilder.isEmpty()) return false
+        val rawHiragana = rawHiraganaBuilder.toString()
+
+        val rawWithoutSokuonBuilder = StringBuilder(rawHiragana.length)
+        val normBuilder = StringBuilder(rawHiragana.length)
+        var hasSmallVowel = false
+
+        for (ch in rawHiragana) {
+            if (ch == 'っ') continue
+            rawWithoutSokuonBuilder.append(ch)
+            if (ch in SMALL_HIRAGANA_VOWELS) {
+                hasSmallVowel = true
+            }
+            normBuilder.append(normalizeSmallVowel(ch))
+        }
+
+        if (normBuilder.isEmpty()) {
+            // Pure glottal stop breath (e.g. "…っ" / "ッ！")
+            return true
+        }
+
+        val rawWithoutSokuon = rawWithoutSokuonBuilder.toString()
+        val norm = normBuilder.toString()
+
+        // Guard real Japanese dialogue words (while allowing breath sighs like "ふぅ" written with small 'ぅ')
+        if (rawWithoutSokuon in REAL_WORD_EXCLUSIONS) return false
+        if (norm in REAL_WORD_EXCLUSIONS &&
+            !(hasSmallVowel && rawHiragana[0] in VOCAL_BREATH_STARTERS && norm == "ふう")
+        ) {
+            return false
+        }
+
+        // a) Single-kana core (e.g. ん, んっ, あっ, うっ, えっ, ふっ, はっ, ひっ, くっ, ちっ)
+        if (norm.length == 1) return true
+
+        // b) All identical normalized kana repeated >= 2 times (e.g. うううう, ウウウウ, ああああ, んんんっ, うぅ, あぁ)
+        if (norm.length >= 2 && norm.all { it == norm[0] }) return true
+
+        // c) Short breath / exclamation (e.g. はぁ, ふぅ, ひぃ, くぅ, くぅぅ, んぅ, んあっ, ぜぇ)
+        if (isShortBreathExclamation(rawHiragana)) return true
+
+        // d) Exact repeated 2-kana unit >= 2 times (e.g. はぁはぁ, ふぅふぅ, ぜぇぜぇ, びくびく, どきどき, ぷるぷる)
+        if (isRepeatedTwoKanaUnit(norm)) return true
+
+        return false
+    }
+
+    private fun isShortBreathExclamation(rawHiragana: String): Boolean {
+        if (rawHiragana.length !in 2..8) return false
+        val first = rawHiragana[0]
+        if (first !in VOCAL_BREATH_STARTERS) return false
+
+        if (first == 'ん' && rawHiragana.length <= 4) {
+            val allValidAfterN = (1 until rawHiragana.length).all { idx ->
+                val ch = rawHiragana[idx]
+                ch in SMALL_HIRAGANA_VOWELS || ch in FULL_HIRAGANA_VOWELS || ch == 'っ' || ch == 'ん'
+            }
+            if (allValidAfterN) return true
+        }
+
+        var sawSmallVowelOrSokuon = false
+        for (idx in 1 until rawHiragana.length) {
+            val ch = rawHiragana[idx]
+            if (ch in SMALL_HIRAGANA_VOWELS || ch == 'っ') {
+                sawSmallVowelOrSokuon = true
+            } else if (ch != 'ん') {
+                return false
+            }
+        }
+        return sawSmallVowelOrSokuon
+    }
+
+    private fun isRepeatedTwoKanaUnit(norm: String): Boolean {
+        if (norm.length < 4 || norm.length % 2 != 0) return false
+        val u0 = norm[0]
+        val u1 = norm[1]
+        var idx = 2
+        while (idx < norm.length) {
+            if (norm[idx] != u0 || norm[idx + 1] != u1) return false
+            idx += 2
+        }
+        return true
+    }
+
+    private fun toHiraganaOrNull(ch: Char): Char? {
+        return when (ch) {
+            in '\u3041'..'\u3094' -> ch
+            '\u3095' -> 'か'
+            '\u3096' -> 'け'
+            in '\u30A1'..'\u30F4' -> (ch.code - 0x60).toChar()
+            '\u30F5' -> 'か'
+            '\u30F6' -> 'け'
+            '\u30F7' -> 'わ'
+            '\u30FA' -> 'を'
+            else -> null
+        }
+    }
+
+    private fun normalizeSmallVowel(ch: Char): Char {
+        return when (ch) {
+            'ぁ' -> 'あ'
+            'ぃ' -> 'い'
+            'ぅ' -> 'う'
+            'ぇ' -> 'え'
+            'ぉ' -> 'お'
+            else -> ch
+        }
+    }
+
+    private fun isLatinOrDigit(ch: Char): Boolean {
+        return ch in 'A'..'Z' ||
+            ch in 'a'..'z' ||
+            ch in '0'..'9' ||
+            ch in 'Ａ'..'Ｚ' ||
+            ch in 'ａ'..'ｚ' ||
+            ch in '０'..'９'
     }
 
     internal fun isCjkIdeograph(ch: Char): Boolean {

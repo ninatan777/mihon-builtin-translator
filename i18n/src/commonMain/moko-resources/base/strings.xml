@@ -1131,6 +1131,8 @@
     <string name="pref_translation_sfx_translate_all">Translate all text and SFX</string>
     <string name="pref_translation_sfx_speech_only">Speech bubbles only (keep original SFX)</string>
     <string name="pref_translation_sfx_floating_outline">Floating stroked SFX (do not erase art)</string>
+    <string name="pref_translation_preserve_short_vocals">Keep short vocalizations &amp; repeated sounds</string>
+    <string name="pref_translation_preserve_short_vocals_summary">Keep single-character or repeated kana sounds (e.g. んっ, うううう, はぁはぁ) in original artwork without translating</string>
     <string name="pref_translation_font_scale">Typesetting font scale</string>
     <string name="pref_translation_category_cloud_api">Cloud API (OpenAI-compatible)</string>
     <string name="pref_translation_cloud_base_url">API Base URL</string>

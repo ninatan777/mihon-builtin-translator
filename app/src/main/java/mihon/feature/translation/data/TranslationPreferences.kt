@@ -77,6 +77,11 @@ class TranslationPreferences(
         SfxTranslationMode.TRANSLATE_ALL,
     )
 
+    val preserveShortVocals: Preference<Boolean> = preferenceStore.getBoolean(
+        "translation_preserve_short_vocals",
+        true,
+    )
+
     val glossaryRaw: Preference<String> = preferenceStore.getString(
         "translation_glossary_raw",
         "",
@@ -325,6 +330,7 @@ class TranslationPreferences(
             engineMode.get()
         }
         val excludeSfx = sfxMode.get() == SfxTranslationMode.SPEECH_ONLY_KEEP_SFX
+        val preserveVocals = preserveShortVocals.get()
         val normalizedGlossary = mergedGlossary(mangaId)
             .entries
             .sortedBy { it.key }
@@ -342,6 +348,8 @@ class TranslationPreferences(
             append(translationStyle.get().name)
             append('|')
             append(excludeSfx)
+            append('|')
+            append(preserveVocals)
             append('|')
             append(mangaTitle?.trim().orEmpty())
             append('|')

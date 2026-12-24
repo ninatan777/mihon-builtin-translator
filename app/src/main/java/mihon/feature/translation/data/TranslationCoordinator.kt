@@ -701,20 +701,35 @@ class TranslationCoordinator(
             }
 
             val classification = SfxTextClassifier.reclassifyBlocks(rawRecognizedBlocks)
+            val preserveShortVocals = preferences.preserveShortVocals.get()
+            var preservedVocalsCount = 0
+            val vocalFilteredBlocks = if (preserveShortVocals) {
+                classification.blocks.filterNot { block ->
+                    val shouldPreserve = SfxTextClassifier.isShortVocalizationOrRepeatedSound(block.originalText)
+                    if (shouldPreserve) {
+                        preservedVocalsCount++
+                    }
+                    shouldPreserve
+                }
+            } else {
+                classification.blocks
+            }
+
             debugLogger?.info(STAGE, pageNumber = page.number) {
                 "Classified ${classification.blocks.size} OCR blocks: " +
                     "bubble=${classification.bubbleDialogueCount}, " +
                     "freePromotedToDialogue=${classification.promotedFreeDialogueCount}, " +
-                    "trueSfx=${classification.retainedSfxCount} (sfxMode=$sfxMode)"
+                    "trueSfx=${classification.retainedSfxCount}, " +
+                    "preservedVocals=$preservedVocalsCount (sfxMode=$sfxMode)"
             }
 
             val recognizedBlocks = filterBlocksForSfxMode(
-                blocks = classification.blocks,
+                blocks = vocalFilteredBlocks,
                 sfxMode = sfxMode,
             )
             if (recognizedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) {
-                    "All ${classification.blocks.size} recognized blocks are true SFX skipped by $sfxMode -> NoText"
+                    "0 translatable blocks remain (preservedVocals=$preservedVocalsCount, sfxMode=$sfxMode) -> NoText"
                 }
                 cache.putMeta(
                     imageHash = imageHash,

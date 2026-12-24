@@ -462,4 +462,80 @@ class TranslationCoordinatorTest {
         advanceUntilIdle()
         cache.cachedMangaSummary().keys shouldBe setOf(202L)
     }
+
+    @Test
+    fun `preserves short vocalizations before LLM when preserveShortVocals is enabled`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val detector = mockk<TextDetector>()
+        val ocr = mockk<OcrEngine>()
+        val translator = mockk<TextTranslator>()
+        val typesetter = mockk<ImageTypesetter>()
+        val fakeBitmap = mockk<Bitmap>(relaxed = true)
+
+        every { detector.isAvailable } returns true
+        every { ocr.isAvailable } returns true
+        coEvery { typesetter.render(any(), any(), any(), any()) } returns fakeBitmap
+
+        val vocalOnlyBlocks = listOf(
+            TextBlock(1, 10f, 10f, 50f, 100f, isVertical = true, originalText = "んっ", isSfx = false),
+            TextBlock(2, 70f, 10f, 110f, 120f, isVertical = true, originalText = "はぁ…はぁ…", isSfx = false),
+        )
+        val mixedBlocks = listOf(
+            TextBlock(1, 10f, 10f, 50f, 100f, isVertical = true, originalText = "うううう", isSfx = false),
+            TextBlock(2, 80f, 10f, 140f, 180f, isVertical = true, originalText = "大丈夫ですか？", isSfx = false),
+        )
+
+        var currentOcrOutput = vocalOnlyBlocks
+        coEvery { detector.detect(any()) } answers { currentOcrOutput.map { it.copy(originalText = "") } }
+        coEvery { ocr.recognize(any(), any(), any()) } answers { currentOcrOutput }
+
+        val sentToLlm = mutableListOf<List<TextBlock>>()
+        coEvery { translator.translatePage(capture(sentToLlm), any()) } answers {
+            val blocks = firstArg<List<TextBlock>>()
+            TranslationBatchResult.Success(
+                translations = blocks.associate { it.id to "译:${it.originalText}" },
+                engineUsed = "deepseek-chat",
+            )
+        }
+
+        val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+            preloadPages.set(0)
+            preserveShortVocals.set(true)
+        }
+        val coordinator = TranslationCoordinator(
+            textDetector = detector,
+            ocrEngine = ocr,
+            textTranslator = translator,
+            imageTypesetter = typesetter,
+            cache = makeCache(),
+            preferences = preferences,
+            parentScope = backgroundScope,
+            dispatcher = dispatcher,
+            decodeBitmap = { fakeBitmap },
+            encodeBitmap = { "rendered".encodeToByteArray() },
+        )
+
+        val pages = makeChapterPages(chapterId = 77L, count = 2)
+
+        // Page 0 has only short vocalizations -> NoText with 0 LLM calls
+        coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 9L, mangaTitle = "VocalTest")
+        advanceUntilIdle()
+        pages[0].translationStateFlow.value shouldBe TranslationStatus.NoText
+        coVerify(exactly = 0) { val _ = translator.translatePage(any(), any()) }
+
+        // Page 1 has "うううう" + "大丈夫ですか？" -> only "大丈夫ですか？" is sent to LLM
+        currentOcrOutput = mixedBlocks
+        coordinator.onPageSelected(pages, currentIndex = 1, mangaId = 9L, mangaTitle = "VocalTest")
+        advanceUntilIdle()
+        pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+        sentToLlm.single().map { it.originalText } shouldBe listOf("大丈夫ですか？")
+
+        // Turning preserveShortVocals OFF invalidates configFingerprint and translates Page 0's vocalizations
+        currentOcrOutput = vocalOnlyBlocks
+        preferences.preserveShortVocals.set(false)
+        coordinator.refreshRenderedPages(pages, currentIndex = 0, mangaId = 9L, mangaTitle = "VocalTest")
+        advanceUntilIdle()
+        pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+        sentToLlm.last().map { it.originalText } shouldBe listOf("んっ", "はぁ…はぁ…")
+    }
 }

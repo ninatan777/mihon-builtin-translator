@@ -166,4 +166,60 @@ class SfxTextClassifierTest {
         result.blocks[2].isSfx shouldBe false
         result.blocks[3].isSfx shouldBe true
     }
+
+    @Test
+    fun `isShortVocalizationOrRepeatedSound matches single-char breaths repeated sounds and panting`() {
+        val vocalizations = listOf(
+            "ん",
+            "んっ",
+            "うっ",
+            "うぅ",
+            "うううう",
+            "ウウウウ",
+            "ああああ",
+            "んんんっ",
+            "はぁ…はぁ…",
+            "ふぅふぅ",
+            "ぜぇぜぇ",
+            "びくびく",
+            "どきどき",
+            "ぷるぷる",
+            "くぅぅ",
+            "はぁ",
+            "ふぅ",
+            "ひぃ",
+            "んぅ",
+            "んあっ",
+            "あっ！",
+        )
+        for (sample in vocalizations) {
+            SfxTextClassifier.isShortVocalizationOrRepeatedSound(sample) shouldBe true
+        }
+    }
+
+    @Test
+    fun `isShortVocalizationOrRepeatedSound never matches meaningful Japanese dialogue words or Kanji`() {
+        val meaningfulDialogue = listOf(
+            "はい",
+            "いい",
+            "なに",
+            "うそ",
+            "いや",
+            "だめ",
+            "やだ",
+            "おい",
+            "もう",
+            "まだ",
+            "すき",
+            "まて",
+            "うん",
+            "ブラが…",
+            "隣かぁ",
+            "待って",
+            "OK！",
+        )
+        for (dialogue in meaningfulDialogue) {
+            SfxTextClassifier.isShortVocalizationOrRepeatedSound(dialogue) shouldBe false
+        }
+    }
 }

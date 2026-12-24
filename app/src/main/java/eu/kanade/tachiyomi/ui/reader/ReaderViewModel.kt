@@ -1004,7 +1004,8 @@ class ReaderViewModel(
                 combine(
                     translationPreferences.fontScale.changes(),
                     translationPreferences.sfxMode.changes(),
-                ) { scale, sfx -> scale to sfx }
+                    translationPreferences.preserveShortVocals.changes(),
+                ) { scale, sfx, preserveVocals -> Triple(scale, sfx, preserveVocals) }
                     .drop(1)
                     .collect {
                         if (state.value.translationEnabled) {

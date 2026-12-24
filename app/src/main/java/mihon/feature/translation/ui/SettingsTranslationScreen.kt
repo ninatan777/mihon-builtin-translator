@@ -187,6 +187,13 @@ data object SettingsTranslationScreen : SearchableSettings {
                     title = stringResource(MR.strings.pref_translation_sfx_mode),
                 ),
             )
+            add(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = translationPreferences.preserveShortVocals,
+                    title = stringResource(MR.strings.pref_translation_preserve_short_vocals),
+                    subtitle = stringResource(MR.strings.pref_translation_preserve_short_vocals_summary),
+                ),
+            )
             add(getFontScalePreference(translationPreferences))
             add(getCloudApiGroup(translationPreferences, cloudTranslator))
             add(
