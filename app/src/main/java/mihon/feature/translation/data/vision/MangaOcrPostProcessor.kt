@@ -1,7 +1,10 @@
 package mihon.feature.translation.data.vision
 
+import kotlin.math.exp
+
 /**
- * Pure JVM vocabulary parser, repetition loop stopper, and Japanese text normalizer for [OnnxMangaOcrEngine].
+ * Pure JVM vocabulary parser, softmax confidence gate, hallucination filter, repetition loop stopper,
+ * and Japanese text normalizer for [OnnxMangaOcrEngine].
  */
 internal object MangaOcrPostProcessor {
 
@@ -11,9 +14,21 @@ internal object MangaOcrPostProcessor {
     const val MAX_DECODE_TOKENS = 128
     const val MAX_IDENTICAL_REPEAT = 6
 
+    const val MIN_FREE_TEXT_OCR_PROB = 0.65f
+    const val MIN_BUBBLE_TEXT_OCR_PROB = 0.45f
+    const val HIGH_CONFIDENCE_LONG_FREE_TEXT_PROB = 0.80f
+    const val MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN = 45
+    const val MIN_HALLUCINATION_ASCII_LETTERS = 10
+
     private val SPECIAL_TOKEN_REGEX = Regex("^(\\[[A-Z0-9_]+]|<[^>]+>)$")
     private val MULTI_DOT_REGEX = Regex("(\\.{2,}|．{2,}|・{3,})")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
+    private val URL_HALLUCINATION_REGEX = Regex("(?i)(https?://|www\\.|[a-z0-9-]+\\.(com|jp|net|org)\\b)")
+
+    data class TokenPrediction(
+        val tokenId: Int,
+        val probability: Float,
+    )
 
     fun parseVocab(lines: Sequence<String>): List<String> {
         return lines.map { it.trimEnd('\r', '\n') }.toList()
@@ -138,5 +153,91 @@ internal object MangaOcrPostProcessor {
 
     private fun isAsciiWordChar(ch: Char): Boolean {
         return ch.code in 0x21..0x7E && ch.isLetterOrDigit()
+    }
+
+    /**
+     * Computes the argmax token ID and its numerically stable softmax probability from a single-step [logits] vector.
+     */
+    fun argmaxWithSoftmaxProb(logits: FloatArray): TokenPrediction {
+        if (logits.isEmpty()) return TokenPrediction(tokenId = -1, probability = 0f)
+
+        var bestId = 0
+        var maxLogit = Float.NEGATIVE_INFINITY
+        for (i in logits.indices) {
+            val v = logits[i]
+            if (v > maxLogit) {
+                maxLogit = v
+                bestId = i
+            }
+        }
+        if (!maxLogit.isFinite()) {
+            return TokenPrediction(tokenId = -1, probability = 0f)
+        }
+
+        var sumExp = 0.0
+        for (v in logits) {
+            if (v.isFinite()) {
+                sumExp += exp((v - maxLogit).toDouble())
+            }
+        }
+        val prob = if (sumExp > 0.0) (1.0 / sumExp).toFloat().coerceIn(0f, 1f) else 0f
+        return TokenPrediction(tokenId = bestId, probability = prob)
+    }
+
+    /**
+     * Filters Manga-OCR hallucinations caused by non-text artwork crops (curtain folds, halftone lines, borders).
+     */
+    fun isLikelyHallucination(
+        text: String,
+        avgTokenProb: Float,
+        isFreeText: Boolean,
+        boxWidth: Float = 0f,
+        boxHeight: Float = 0f,
+    ): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+
+        val minProb = if (isFreeText) MIN_FREE_TEXT_OCR_PROB else MIN_BUBBLE_TEXT_OCR_PROB
+        if (avgTokenProb < minProb) return true
+
+        if (URL_HALLUCINATION_REGEX.containsMatchIn(trimmed)) return true
+
+        var coreLen = 0
+        var asciiLetters = 0
+        var hasAsciiUpper = false
+        var hasAsciiLower = false
+        var hasSlash = false
+
+        for (ch in trimmed) {
+            if (ch.isLetterOrDigit()) {
+                coreLen++
+            }
+            when (ch) {
+                in 'A'..'Z' -> {
+                    asciiLetters++
+                    hasAsciiUpper = true
+                }
+                in 'a'..'z' -> {
+                    asciiLetters++
+                    hasAsciiLower = true
+                }
+                '/' -> hasSlash = true
+            }
+        }
+
+        if (isFreeText) {
+            if (asciiLetters >= MIN_HALLUCINATION_ASCII_LETTERS && (hasSlash || (hasAsciiUpper && hasAsciiLower))) {
+                return true
+            }
+            if (coreLen > MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN && avgTokenProb < HIGH_CONFIDENCE_LONG_FREE_TEXT_PROB) {
+                return true
+            }
+            val boxArea = boxWidth * boxHeight
+            if (boxArea in 1f..3_200f && coreLen > 28 && avgTokenProb < 0.85f) {
+                return true
+            }
+        }
+
+        return false
     }
 }

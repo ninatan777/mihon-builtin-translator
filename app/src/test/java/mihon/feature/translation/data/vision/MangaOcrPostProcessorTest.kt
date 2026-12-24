@@ -1,5 +1,6 @@
 package mihon.feature.translation.data.vision
 
+import io.kotest.matchers.floats.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 
@@ -75,5 +76,73 @@ class MangaOcrPostProcessorTest {
         // "行く" followed by 3x repeated 3-gram ("あいう") -> collapsed to single "あいう"
         val repeatedTrigram = listOf(5, 6, 13, 14, 15, 13, 14, 15, 13, 14, 15)
         MangaOcrPostProcessor.decodeTokens(repeatedTrigram, sampleVocab) shouldBe "行くあいう"
+    }
+
+    @Test
+    fun `argmaxWithSoftmaxProb computes winning token and numerically stable probability`() {
+        val pred = MangaOcrPostProcessor.argmaxWithSoftmaxProb(floatArrayOf(-2f, 5f, 0f, -1f))
+        pred.tokenId shouldBe 1
+        pred.probability shouldBeGreaterThan 0.98f
+
+        // Extreme logits must never overflow to NaN or Infinity
+        val extreme = MangaOcrPostProcessor.argmaxWithSoftmaxProb(floatArrayOf(10_000f, 10_020f, -10_000f))
+        extreme.tokenId shouldBe 1
+        extreme.probability shouldBeGreaterThan 0.99f
+    }
+
+    @Test
+    fun `isLikelyHallucination rejects low confidence URLs and curtain gibberish while keeping crisp Japanese`() {
+        // Low-confidence curtain fold hallucination on text_free (< 0.65)
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "カードロトアイスクリーム",
+            avgTokenProb = 0.52f,
+            isFreeText = true,
+        ) shouldBe true
+
+        // Low-confidence bubble noise (< 0.45)
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "謎の文字列",
+            avgTokenProb = 0.39f,
+            isFreeText = false,
+        ) shouldBe true
+
+        // Watermark / social-post URL & mixed-case Latin hallucination on curtain stripes
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "この投稿をお気に入り登録 12月13日 Instarkandrom/Hown",
+            avgTokenProb = 0.81f,
+            isFreeText = true,
+        ) shouldBe true
+
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "詳細は example.jp をご覧ください",
+            avgTokenProb = 0.86f,
+            isFreeText = false,
+        ) shouldBe true
+
+        // Improbable 50-char hallucinated paragraph on a medium-confidence free-text strip
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "あ".repeat(50),
+            avgTokenProb = 0.72f,
+            isFreeText = true,
+        ) shouldBe true
+
+        // Crisp real Japanese unbubbled monologue and dialogue pass cleanly
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "よりによってただでさえ代えが少ない",
+            avgTokenProb = 0.93f,
+            isFreeText = true,
+        ) shouldBe false
+
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "ブラが…",
+            avgTokenProb = 0.91f,
+            isFreeText = true,
+        ) shouldBe false
+
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "行くぞ！OK！",
+            avgTokenProb = 0.89f,
+            isFreeText = false,
+        ) shouldBe false
     }
 }

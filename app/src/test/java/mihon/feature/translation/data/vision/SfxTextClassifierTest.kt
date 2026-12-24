@@ -81,4 +81,89 @@ class SfxTextClassifierTest {
         result.blocks[1].isSfx shouldBe false
         result.blocks[2].isSfx shouldBe true
     }
+
+    @Test
+    fun `promotes katakana noun with hiragana particle like ブラが while keeping katakana sfx suffixes as SFX`() {
+        val grammaticalPhrases = listOf(
+            "ブラが…",
+            "パンツを",
+            "スマホは",
+            "ダメだ",
+            "マジか",
+        )
+        for (phrase in grammaticalPhrases) {
+            SfxTextClassifier.classifyIsSfx(initialIsSfx = true, ocrText = phrase) shouldBe false
+        }
+
+        val soundEffects = listOf(
+            "ビュオオ",
+            "パサ…",
+            "フワァ〜",
+            "フワぁ〜",
+            "ビクっ",
+            "ドキッ",
+        )
+        for (sfx in soundEffects) {
+            SfxTextClassifier.classifyIsSfx(initialIsSfx = true, ocrText = sfx) shouldBe true
+        }
+    }
+
+    @Test
+    fun `reclassifyBlocks rescues adjacent unbubbled dialogue continuation column without promoting katakana SFX`() {
+        val blocks = listOf(
+            // Main unbubbled monologue column (promoted via Kanji & >=6 core chars)
+            TextBlock(
+                id = 1,
+                left = 540f,
+                top = 120f,
+                right = 610f,
+                bottom = 360f,
+                isVertical = true,
+                originalText = "よりによって ただでさえ 代えが少ない",
+                isSfx = true,
+            ),
+            // Adjacent left column with katakana noun + hiragana particle
+            TextBlock(
+                id = 2,
+                left = 485f,
+                top = 130f,
+                right = 525f,
+                bottom = 240f,
+                isVertical = true,
+                originalText = "ブラが…",
+                isSfx = true,
+            ),
+            // Adjacent continuation column (<6 pure hiragana chars, rescued via spatial neighbor!)
+            TextBlock(
+                id = 3,
+                left = 430f,
+                top = 135f,
+                right = 470f,
+                bottom = 245f,
+                isVertical = true,
+                originalText = "もうやだ…",
+                isSfx = true,
+            ),
+            // Nearby pure-katakana wind SFX must remain true SFX
+            TextBlock(
+                id = 4,
+                left = 360f,
+                top = 140f,
+                right = 410f,
+                bottom = 260f,
+                isVertical = true,
+                originalText = "ビュオオ",
+                isSfx = true,
+            ),
+        )
+
+        val result = SfxTextClassifier.reclassifyBlocks(blocks)
+
+        result.promotedFreeDialogueCount shouldBe 3
+        result.retainedSfxCount shouldBe 1
+        result.blocks[0].isSfx shouldBe false
+        result.blocks[1].isSfx shouldBe false
+        result.blocks[2].isSfx shouldBe false
+        result.blocks[3].isSfx shouldBe true
+    }
 }

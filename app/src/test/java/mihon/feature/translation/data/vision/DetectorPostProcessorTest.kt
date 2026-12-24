@@ -70,7 +70,7 @@ class DetectorPostProcessorTest {
     }
 
     @Test
-    fun `decodeOfficialOutputs filters class 0 and low scores keeps 0_28 free text and applies tile offset`() {
+    fun `decodeOfficialOutputs rejects sub-0_38 bubble and sub-0_42 curtain noise while keeping real detections`() {
         val labels = intArrayOf(
             DetectorPostProcessor.CLASS_BUBBLE,
             DetectorPostProcessor.CLASS_TEXT_BUBBLE,
@@ -78,8 +78,8 @@ class DetectorPostProcessorTest {
             DetectorPostProcessor.CLASS_TEXT_FREE,
             DetectorPostProcessor.CLASS_TEXT_FREE,
         )
-        // 0.30 bubble is dropped (<0.35), while 0.28 text_free narration is kept (>=0.25) and 0.20 text_free is dropped
-        val scores = floatArrayOf(0.99f, 0.82f, 0.30f, 0.28f, 0.20f)
+        // 0.36 bubble (<0.38) and 0.40 text_free curtain stripe (<0.42) are dropped; 0.82 bubble & 0.56 text_free kept
+        val scores = floatArrayOf(0.99f, 0.82f, 0.36f, 0.56f, 0.40f)
         val boxes = floatArrayOf(
             10f, 10f, 200f, 200f,
             100f, 50f, 180f, 250f,
@@ -102,6 +102,52 @@ class DetectorPostProcessorTest {
         decoded[0].bottom shouldBe 1250f
         decoded[0].classId shouldBe DetectorPostProcessor.CLASS_TEXT_BUBBLE
         decoded[1].classId shouldBe DetectorPostProcessor.CLASS_TEXT_FREE
+    }
+
+    @Test
+    fun `nonMaxSuppression suppresses nested lower-score boxes when containment reaches 0_75 even with low IoU`() {
+        val outerSpeechBox = DetectorPostProcessor.RawDetection(
+            left = 100f,
+            top = 100f,
+            right = 300f,
+            bottom = 400f,
+            score = 0.91f,
+            classId = DetectorPostProcessor.CLASS_TEXT_BUBBLE,
+        )
+        // Area = 100 * 120 = 12_000 inside 60_000 outer box -> IoU = 0.20 (<0.45), containment = 1.00 (>=0.75)
+        val nestedGarbageBox = DetectorPostProcessor.RawDetection(
+            left = 120f,
+            top = 130f,
+            right = 220f,
+            bottom = 250f,
+            score = 0.49f,
+            classId = DetectorPostProcessor.CLASS_TEXT_FREE,
+        )
+        // 80% inside outerSpeechBox (x: 220..320 -> 80px inside 100px width -> containment = 0.80 >= 0.75)
+        val mostlyContainedBox = DetectorPostProcessor.RawDetection(
+            left = 220f,
+            top = 150f,
+            right = 320f,
+            bottom = 250f,
+            score = 0.45f,
+            classId = DetectorPostProcessor.CLASS_TEXT_FREE,
+        )
+        val separateBox = DetectorPostProcessor.RawDetection(
+            left = 500f,
+            top = 120f,
+            right = 580f,
+            bottom = 300f,
+            score = 0.78f,
+            classId = DetectorPostProcessor.CLASS_TEXT_BUBBLE,
+        )
+
+        val kept = DetectorPostProcessor.nonMaxSuppression(
+            listOf(nestedGarbageBox, outerSpeechBox, mostlyContainedBox, separateBox),
+        )
+
+        kept shouldHaveSize 2
+        kept[0] shouldBe outerSpeechBox
+        kept[1] shouldBe separateBox
     }
 
     @Test

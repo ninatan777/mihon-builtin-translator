@@ -29,6 +29,7 @@ import java.nio.ByteBuffer
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -60,6 +61,13 @@ class OnnxMangaOcrEngine(
             }
         }
     }
+
+    private data class SingleBlockOcrOutcome(
+        val rawText: String,
+        val acceptedText: String,
+        val avgTokenProb: Float,
+        val rejectedAsHallucination: Boolean,
+    )
 
     private val sessionMutex = Mutex()
     private var loadedBundle: LoadedOcrBundle? = null
@@ -98,17 +106,27 @@ class OnnxMangaOcrEngine(
             for ((index, block) in blocks.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val bubbleMark = TimeSource.Monotonic.markNow()
-                val recognizedText = recognizeSingleBlock(
+                val outcome = recognizeSingleBlock(
                     env = env,
                     bundle = bundle,
                     fullBitmap = bitmap,
                     block = block,
                 )
                 val elapsedMs = bubbleMark.elapsedNow().inWholeMilliseconds
-                debugLogger?.debug(STAGE) {
-                    "Block #${block.id} (${elapsedMs}ms, sfx=${block.isSfx}): \"$recognizedText\""
+                val detFormatted = String.format(Locale.US, "%.2f", block.confidence)
+                val ocrFormatted = String.format(Locale.US, "%.2f", outcome.avgTokenProb)
+                if (outcome.rejectedAsHallucination) {
+                    debugLogger?.info(STAGE) {
+                        "Rejected hallucination block #${block.id} (${elapsedMs}ms, sfx=${block.isSfx}, " +
+                            "det=$detFormatted, ocr=$ocrFormatted): \"${outcome.rawText}\""
+                    }
+                } else {
+                    debugLogger?.info(STAGE) {
+                        "Block #${block.id} (${elapsedMs}ms, sfx=${block.isSfx}, " +
+                            "det=$detFormatted, ocr=$ocrFormatted): \"${outcome.acceptedText}\""
+                    }
                 }
-                results.add(block.copy(originalText = recognizedText))
+                results.add(block.copy(originalText = outcome.acceptedText))
                 onProgress?.invoke((index + 1).toFloat() / total.toFloat())
             }
             results
@@ -192,8 +210,14 @@ class OnnxMangaOcrEngine(
         bundle: LoadedOcrBundle,
         fullBitmap: Bitmap,
         block: TextBlock,
-    ): String {
-        val croppedBuffer = cropAndPreprocessToGrayscaleRgb(fullBitmap, block) ?: return ""
+    ): SingleBlockOcrOutcome {
+        val emptyOutcome = SingleBlockOcrOutcome(
+            rawText = "",
+            acceptedText = "",
+            avgTokenProb = 0f,
+            rejectedAsHallucination = false,
+        )
+        val croppedBuffer = cropAndPreprocessToGrayscaleRgb(fullBitmap, block) ?: return emptyOutcome
         val imageShape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
 
         var encoderHiddenTensor: OnnxTensor? = null
@@ -214,15 +238,15 @@ class OnnxMangaOcrEngine(
                         it.contains("last_hidden_state", ignoreCase = true)
                     } ?: bundle.encoderSession.outputNames.first()
                     val outTensor = encResult.get(outName).orElse(null) as? OnnxTensor
-                        ?: return ""
-                    val buf = outTensor.floatBuffer ?: return ""
+                        ?: return emptyOutcome
+                    val buf = outTensor.floatBuffer ?: return emptyOutcome
                     val floats = FloatArray(buf.remaining())
                     buf.get(floats)
                     floats to outTensor.info.shape
                 }
             }
 
-            if (hiddenShape.size < 3) return ""
+            if (hiddenShape.size < 3) return emptyOutcome
             val encoderSeqLen = hiddenShape[1].toInt()
             encoderHiddenTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(hiddenArray), hiddenShape)
 
@@ -235,7 +259,7 @@ class OnnxMangaOcrEngine(
                     val ti = info.info as? TensorInfo
                     ti?.type == OnnxJavaType.INT64 || ti?.type == OnnxJavaType.INT32
                 }?.key
-                ?: return ""
+                ?: return emptyOutcome
 
             val encoderHiddenName = decoderInputNames.firstOrNull { it == "encoder_hidden_states" }
                 ?: decoderInputNames.firstOrNull { it.contains("encoder_hidden", ignoreCase = true) }
@@ -243,7 +267,7 @@ class OnnxMangaOcrEngine(
                     val ti = info.info as? TensorInfo
                     name != inputIdsName && ti?.type == OnnxJavaType.FLOAT && ti.shape.size == 3
                 }?.key
-                ?: return ""
+                ?: return emptyOutcome
 
             val encoderMaskName = decoderInputNames.firstOrNull { it == "encoder_attention_mask" }
             if (encoderMaskName != null) {
@@ -260,13 +284,14 @@ class OnnxMangaOcrEngine(
             val sequence = ArrayList<Int>(32)
             sequence.add(MangaOcrPostProcessor.BOS_TOKEN_ID)
             val generatedOnly = ArrayList<Int>(32)
+            var probSum = 0f
 
             while (generatedOnly.size < MangaOcrPostProcessor.MAX_DECODE_TOKENS) {
                 currentCoroutineContext().ensureActive()
                 val curLen = sequence.size
                 val stepTensorsToClose = ArrayList<OnnxTensor>(3)
 
-                val nextTokenId = try {
+                val prediction = try {
                     val idsTensor = createSequenceIdsTensor(env, inputIdsType, sequence)
                     stepTensorsToClose.add(idsTensor)
 
@@ -299,8 +324,8 @@ class OnnxMangaOcrEngine(
                             it.equals("logits", ignoreCase = true)
                         } ?: bundle.decoderSession.outputNames.first()
                         val logitsTensor = decResult.get(logitsName).orElse(null) as? OnnxTensor
-                            ?: return ""
-                        argmaxLastToken(logitsTensor)
+                            ?: return emptyOutcome
+                        argmaxWithSoftmaxProb(logitsTensor)
                     }
                 } finally {
                     for (t in stepTensorsToClose) {
@@ -311,11 +336,12 @@ class OnnxMangaOcrEngine(
                     }
                 }
 
-                if (nextTokenId < 0 || nextTokenId == MangaOcrPostProcessor.EOS_TOKEN_ID) {
+                if (prediction.tokenId < 0 || prediction.tokenId == MangaOcrPostProcessor.EOS_TOKEN_ID) {
                     break
                 }
-                sequence.add(nextTokenId)
-                generatedOnly.add(nextTokenId)
+                sequence.add(prediction.tokenId)
+                generatedOnly.add(prediction.tokenId)
+                probSum += prediction.probability
 
                 if (MangaOcrPostProcessor.shouldStopOnRepetition(generatedOnly)) {
                     debugLogger?.warn(STAGE) { "Stopped repetitive OCR token loop on block #${block.id}" }
@@ -323,7 +349,21 @@ class OnnxMangaOcrEngine(
                 }
             }
 
-            return MangaOcrPostProcessor.decodeTokens(generatedOnly, bundle.vocab)
+            val avgProb = if (generatedOnly.isNotEmpty()) probSum / generatedOnly.size.toFloat() else 0f
+            val decoded = MangaOcrPostProcessor.decodeTokens(generatedOnly, bundle.vocab)
+            val rejected = MangaOcrPostProcessor.isLikelyHallucination(
+                text = decoded,
+                avgTokenProb = avgProb,
+                isFreeText = block.isSfx,
+                boxWidth = block.width,
+                boxHeight = block.height,
+            )
+            return SingleBlockOcrOutcome(
+                rawText = decoded,
+                acceptedText = if (rejected) "" else decoded,
+                avgTokenProb = avgProb,
+                rejectedAsHallucination = rejected,
+            )
         } finally {
             try {
                 encoderMaskTensor?.close()
@@ -423,29 +463,23 @@ class OnnxMangaOcrEngine(
         }
     }
 
-    private fun argmaxLastToken(logitsTensor: OnnxTensor): Int {
+    private fun argmaxWithSoftmaxProb(logitsTensor: OnnxTensor): MangaOcrPostProcessor.TokenPrediction {
+        val invalid = MangaOcrPostProcessor.TokenPrediction(tokenId = -1, probability = 0f)
         val shape = logitsTensor.info.shape
-        if (shape.isEmpty()) return -1
+        if (shape.isEmpty()) return invalid
         val vocabSize = shape.last().toInt()
-        if (vocabSize <= 0) return -1
+        if (vocabSize <= 0) return invalid
 
-        val buf = logitsTensor.floatBuffer ?: return -1
+        val buf = logitsTensor.floatBuffer ?: return invalid
         val totalFloats = buf.remaining()
-        if (totalFloats < vocabSize) return -1
+        if (totalFloats < vocabSize) return invalid
 
         val lastStepStart = totalFloats - vocabSize
         buf.position(buf.position() + lastStepStart)
 
-        var bestId = 0
-        var bestVal = Float.NEGATIVE_INFINITY
-        for (vocabIdx in 0 until vocabSize) {
-            val logit = buf.get()
-            if (logit > bestVal) {
-                bestVal = logit
-                bestId = vocabIdx
-            }
-        }
-        return bestId
+        val stepLogits = FloatArray(vocabSize)
+        buf.get(stepLogits)
+        return MangaOcrPostProcessor.argmaxWithSoftmaxProb(stepLogits)
     }
 
     companion object {

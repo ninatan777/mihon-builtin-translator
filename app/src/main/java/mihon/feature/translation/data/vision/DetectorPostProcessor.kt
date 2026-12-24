@@ -12,9 +12,10 @@ import kotlin.math.min
 internal object DetectorPostProcessor {
 
     const val INPUT_SIZE = 640
-    const val DEFAULT_SCORE_THRESHOLD = 0.35f
-    const val DEFAULT_FREE_TEXT_SCORE_THRESHOLD = 0.25f
+    const val DEFAULT_SCORE_THRESHOLD = 0.38f
+    const val DEFAULT_FREE_TEXT_SCORE_THRESHOLD = 0.42f
     const val DEFAULT_NMS_IOU_THRESHOLD = 0.45f
+    const val DEFAULT_CONTAINMENT_THRESHOLD = 0.75f
     const val MIN_BOX_SIZE_PX = 12f
     const val MAX_SINGLE_TILE_HEIGHT = 2000
     const val LONG_STRIP_ASPECT_LIMIT = 2.2f
@@ -123,8 +124,8 @@ internal object DetectorPostProcessor {
                 -1f
             }
 
-            // Class 0 (bubble container) is intentionally ignored; text_free uses a slightly lower
-            // threshold so small unbubbled narration/monologue lines are retained for OCR classification.
+            // Class 0 (bubble container) is intentionally ignored; text_free requires a stricter
+            // threshold to avoid false positives on curtain folds and halftone stripes.
             val bestClass: Int
             val bestScore: Float
             if (scoreBubbleText >= bubbleScoreThreshold && scoreBubbleText >= scoreFreeText) {
@@ -281,14 +282,24 @@ internal object DetectorPostProcessor {
     internal fun nonMaxSuppression(
         detections: List<RawDetection>,
         iouThreshold: Float = DEFAULT_NMS_IOU_THRESHOLD,
+        containmentThreshold: Float = DEFAULT_CONTAINMENT_THRESHOLD,
     ): List<RawDetection> {
         if (detections.size <= 1) return detections
         val sorted = detections.sortedByDescending { it.score }
         val kept = ArrayList<RawDetection>(sorted.size)
 
         for (candidate in sorted) {
+            val candidateArea = candidate.area
             val suppressed = kept.any { existing ->
-                computeIoU(existing, candidate) >= iouThreshold
+                val interArea = computeIntersectionArea(existing, candidate)
+                if (interArea <= 0f) {
+                    false
+                } else {
+                    val unionArea = existing.area + candidateArea - interArea
+                    val iou = if (unionArea > 0f) interArea / unionArea else 0f
+                    val containment = if (candidateArea > 0f) interArea / candidateArea else 0f
+                    iou >= iouThreshold || containment >= containmentThreshold
+                }
             }
             if (!suppressed) {
                 kept.add(candidate)
@@ -298,16 +309,20 @@ internal object DetectorPostProcessor {
     }
 
     internal fun computeIoU(a: RawDetection, b: RawDetection): Float {
+        val interArea = computeIntersectionArea(a, b)
+        if (interArea <= 0f) return 0f
+        val unionArea = a.area + b.area - interArea
+        return if (unionArea > 0f) interArea / unionArea else 0f
+    }
+
+    internal fun computeIntersectionArea(a: RawDetection, b: RawDetection): Float {
         val interLeft = max(a.left, b.left)
         val interTop = max(a.top, b.top)
         val interRight = min(a.right, b.right)
         val interBottom = min(a.bottom, b.bottom)
         val interW = (interRight - interLeft).coerceAtLeast(0f)
         val interH = (interBottom - interTop).coerceAtLeast(0f)
-        val interArea = interW * interH
-        if (interArea <= 0f) return 0f
-        val unionArea = a.area + b.area - interArea
-        return if (unionArea > 0f) interArea / unionArea else 0f
+        return interW * interH
     }
 
     internal fun sigmoid(x: Float): Float {
