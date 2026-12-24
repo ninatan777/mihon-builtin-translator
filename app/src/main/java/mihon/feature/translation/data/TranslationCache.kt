@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import mihon.core.common.cache.TtlDiskCache
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.domain.model.PageTranslationMeta
 import tachiyomi.core.common.util.system.logcat
 import java.io.File
@@ -41,18 +42,21 @@ class TranslationCache(
     saveDelay: Duration = 2.seconds,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     now: () -> Long = System::currentTimeMillis,
+    private val debugLogger: TranslationDebugLogger? = null,
 ) {
 
     constructor(
         context: Context,
         json: Json,
         scope: CoroutineScope,
+        debugLogger: TranslationDebugLogger? = null,
     ) : this(
         rootDir = File(context.cacheDir, CACHE_DIR_NAME),
         indexDir = File(context.noBackupFilesDir, CACHE_DIR_NAME),
         json = json,
         scope = scope,
         formatSize = { bytes -> Formatter.formatFileSize(context, bytes) },
+        debugLogger = debugLogger,
     )
 
     private val metaCache = TtlDiskCache(
@@ -87,10 +91,15 @@ class TranslationCache(
         val input = metaCache.open(key) ?: return null
         return try {
             val raw = withContext(dispatcher) { input.bufferedReader().use { it.readText() } }
-            json.decodeFromString<PageTranslationMeta>(raw)
+            json.decodeFromString<PageTranslationMeta>(raw).also { meta ->
+                debugLogger?.debug(STAGE) {
+                    "Meta cache hit hash=${imageHash.take(10)} blocks=${meta.blocks.size} engine=${meta.engineUsed}"
+                }
+            }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logcat(LogPriority.WARN, e) { "Failed to read page translation metadata from cache" }
+            debugLogger?.warn(STAGE) { "Corrupt meta cache evicted hash=${imageHash.take(10)}: ${e.message}" }
             metaCache.remove(key)
             null
         }
@@ -101,6 +110,9 @@ class TranslationCache(
         try {
             val encoded = json.encodeToString(meta).encodeToByteArray()
             metaCache.put(key) { out -> out.write(encoded) }
+            debugLogger?.debug(STAGE) {
+                "Stored meta hash=${imageHash.take(10)} blocks=${meta.blocks.size} bytes=${encoded.size}"
+            }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logcat(LogPriority.WARN, e) { "Failed to write page translation metadata to cache" }
@@ -142,7 +154,11 @@ class TranslationCache(
         bytes: ByteArray,
     ): File {
         val key = renderedKey(imageHash, configFingerprint, renderFingerprint)
-        return renderedCache.put(key) { out -> out.write(bytes) }
+        return renderedCache.put(key) { out -> out.write(bytes) }.also {
+            debugLogger?.debug(STAGE) {
+                "Stored rendered image hash=${imageHash.take(10)} render=$renderFingerprint bytes=${bytes.size}"
+            }
+        }
     }
 
     suspend fun totalSizeBytes(): Long = metaCache.totalSize() + renderedCache.totalSize()
@@ -150,7 +166,9 @@ class TranslationCache(
     suspend fun readableSize(): String = formatSize(totalSizeBytes())
 
     @IgnorableReturnValue
-    suspend fun clear(): Int = metaCache.clear() + renderedCache.clear()
+    suspend fun clear(): Int = (metaCache.clear() + renderedCache.clear()).also { removed ->
+        debugLogger?.info(STAGE) { "Cleared translation cache entries=$removed" }
+    }
 
     private fun metaKey(imageHash: String, configFingerprint: String): String =
         "$imageHash|$configFingerprint"
@@ -163,5 +181,6 @@ class TranslationCache(
 
     companion object {
         const val CACHE_DIR_NAME = "translation_cache"
+        private const val STAGE = "CACHE"
     }
 }

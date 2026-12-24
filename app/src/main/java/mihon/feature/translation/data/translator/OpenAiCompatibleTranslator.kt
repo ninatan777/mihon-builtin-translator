@@ -19,6 +19,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.domain.engine.TextTranslator
 import mihon.feature.translation.domain.model.TextBlock
 import mihon.feature.translation.domain.model.TranslationBatchResult
@@ -38,6 +39,7 @@ class OpenAiCompatibleTranslator(
     private val client: OkHttpClient,
     private val json: Json,
     private val preferences: TranslationPreferences,
+    private val debugLogger: TranslationDebugLogger? = null,
 ) : TextTranslator {
 
     override suspend fun translatePage(
@@ -54,6 +56,7 @@ class OpenAiCompatibleTranslator(
 
         val apiKey = preferences.cloudApiKey.get().trim()
         if (apiKey.isEmpty()) {
+            debugLogger?.warn(STAGE) { "Cloud translation aborted: API key not configured" }
             return TranslationBatchResult.Failure(
                 TranslationFailure.AuthError(
                     message = "Cloud API key is not configured",
@@ -63,12 +66,21 @@ class OpenAiCompatibleTranslator(
         }
 
         val endpointUrl = buildCompletionsEndpoint(preferences.cloudBaseUrl.get())
-            ?: return TranslationBatchResult.Failure(
-                TranslationFailure.Unknown(
-                    message = "Invalid cloud API Base URL",
-                    isInvalidBaseUrl = true,
-                ),
-            )
+            ?: run {
+                debugLogger?.warn(STAGE) { "Cloud translation aborted: invalid Base URL" }
+                return TranslationBatchResult.Failure(
+                    TranslationFailure.Unknown(
+                        message = "Invalid cloud API Base URL",
+                        isInvalidBaseUrl = true,
+                    ),
+                )
+            }
+
+        debugLogger?.info(STAGE) {
+            "POST $endpointUrl model=$model blocks=${activeBlocks.size} style=${context.style} " +
+                "glossary=${context.glossary.size} priorLines=${context.previousPagesContext.size}"
+        }
+        val requestStart = TimeSource.Monotonic.markNow()
 
         val requestPayload = ChatCompletionRequest(
             model = model,
@@ -105,6 +117,8 @@ class OpenAiCompatibleTranslator(
             throw e
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
+            val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+            debugLogger?.error(STAGE) { "Network error after ${elapsedMs}ms: ${e.javaClass.simpleName} ${e.message}" }
             return TranslationBatchResult.Failure(
                 TranslationFailure.NetworkError(
                     message = e.message?.takeIf { it.isNotBlank() } ?: "Network request failed",
@@ -113,6 +127,8 @@ class OpenAiCompatibleTranslator(
             )
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
+            val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+            debugLogger?.error(STAGE) { "Unexpected error after ${elapsedMs}ms: ${e.javaClass.simpleName}" }
             return TranslationBatchResult.Failure(
                 TranslationFailure.Unknown(
                     message = e.message?.takeIf { it.isNotBlank() } ?: "Unexpected translation failure",
@@ -121,16 +137,33 @@ class OpenAiCompatibleTranslator(
             )
         }
 
+        val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
         val (statusCode, responseBody) = responsePair
         if (statusCode !in 200..299) {
-            return TranslationBatchResult.Failure(classifyHttpError(statusCode, responseBody))
+            val classified = classifyHttpError(statusCode, responseBody)
+            debugLogger?.warn(STAGE) {
+                "HTTP $statusCode in ${elapsedMs}ms -> ${classified.javaClass.simpleName}: ${classified.message}"
+            }
+            return TranslationBatchResult.Failure(classified)
         }
 
         return parseCompletionResponse(
             responseBody = responseBody,
             expectedIds = activeBlocks.mapTo(LinkedHashSet()) { it.id },
             engineLabel = model,
-        )
+        ).also { parsed ->
+            when (parsed) {
+                is TranslationBatchResult.Success -> debugLogger?.info(STAGE) {
+                    "HTTP $statusCode OK in ${elapsedMs}ms model=${parsed.engineUsed} " +
+                        "translated=${parsed.translations.size}/${activeBlocks.size} " +
+                        "tokens=${parsed.promptTokens}in/${parsed.completionTokens}out"
+                }
+                is TranslationBatchResult.Failure -> debugLogger?.warn(STAGE) {
+                    "HTTP $statusCode parse/filter failure in ${elapsedMs}ms -> " +
+                        "${parsed.error.javaClass.simpleName}: ${parsed.error.message}"
+                }
+            }
+        }
     }
 
     suspend fun testConnection(): Result<TestConnectionResult> {
@@ -441,6 +474,7 @@ class OpenAiCompatibleTranslator(
     }
 
     companion object {
+        private const val STAGE = "CLOUD"
         private const val SAMPLE_JAPANESE_GREETING = "こんにちは、世界！"
 
         private val CONTENT_FILTER_FINISH_REASONS = setOf(

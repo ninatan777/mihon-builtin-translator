@@ -80,6 +80,7 @@ import mihon.core.metro.AppCoroutineScope
 import mihon.data.cache.ChapterCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.domain.model.TranslationStatus
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.system.logcat
@@ -134,6 +135,7 @@ class ReaderViewModel(
     private val downloadCache: DownloadCache,
     private val translationCoordinator: TranslationCoordinator,
     val translationPreferences: TranslationPreferences,
+    val translationDebugLogger: TranslationDebugLogger,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -366,6 +368,9 @@ class ReaderViewModel(
                 val source = sourceManager.getOrStub(manga.source)
                 incognitoMode = getIncognitoState.await(manga.source)
                 val initialTranslationEnabled = translationPreferences.isEnabledForManga(manga.id, source.language)
+                translationDebugLogger.info("READER") {
+                    "Opened reader mangaId=${manga.id} lang=${source.language} translationEnabled=$initialTranslationEnabled"
+                }
                 mutableState.update {
                     it.copy(
                         manga = manga,
@@ -1046,6 +1051,9 @@ class ReaderViewModel(
         val newEnabled = !state.value.translationEnabled
         translationPreferences.setEnabledForManga(mangaId, newEnabled)
         mutableState.update { it.copy(translationEnabled = newEnabled) }
+        translationDebugLogger.info("READER") {
+            "User toggled translationEnabled=$newEnabled mangaId=$mangaId"
+        }
         if (newEnabled) {
             scheduleActivePageTranslation()
         } else {
@@ -1092,6 +1100,9 @@ class ReaderViewModel(
 
     fun saveMangaGlossary(raw: String) {
         translationPreferences.setMangaGlossaryRaw(mangaId, raw)
+        translationDebugLogger.info("READER") {
+            "Updated manga glossary mangaId=$mangaId terms=${translationPreferences.parseGlossary(raw).size}"
+        }
         if (state.value.translationEnabled) {
             activePage?.let { retranslatePage(it) }
         }

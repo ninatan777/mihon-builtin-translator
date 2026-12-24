@@ -26,22 +26,35 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -61,6 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -78,7 +92,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.getSystemService
 import androidx.core.net.toUri
 import androidx.core.view.WindowInsetsCompat
@@ -101,6 +117,7 @@ import eu.kanade.presentation.reader.components.ChapterNavigatorType
 import eu.kanade.presentation.reader.settings.ReaderSettingsDialog
 import eu.kanade.presentation.util.LEGACY_STORAGE_PERMISSION
 import eu.kanade.presentation.util.hasLegacyStoragePermission
+import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -143,9 +160,14 @@ import kotlinx.coroutines.launch
 import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.core.metro.metroGraph
+import mihon.feature.translation.data.debug.TranslationLogEntry
+import mihon.feature.translation.data.debug.TranslationLogLevel
 import mihon.feature.translation.domain.model.TranslationStatus
 import mihon.feature.translation.ui.formatStatusPillError
 import mihon.feature.translation.ui.formatStatusPillUnavailable
+import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.Close
+import mihon.icons.materialsymbols.rounded.DeleteSweep
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.pluralStringResource
 import tachiyomi.core.common.i18n.stringResource
@@ -351,6 +373,27 @@ class ReaderActivity : BaseActivity() {
                                 end = 12.dp,
                             ),
                     )
+
+                    if (BuildConfig.DEBUG) {
+                        val debugLogEnabled by viewModel.translationPreferences.debugLogEnabled.collectAsState()
+                        val debugOverlayEnabled by
+                            viewModel.translationPreferences.debugLogOverlayEnabled.collectAsState()
+                        if (debugLogEnabled && debugOverlayEnabled) {
+                            val debugEntries by viewModel.translationDebugLogger.entries.collectAsState()
+                            ReaderTranslationDebugOverlay(
+                                entries = debugEntries,
+                                onClear = viewModel.translationDebugLogger::clearLogs,
+                                onClose = { viewModel.translationPreferences.debugLogOverlayEnabled.set(false) },
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .windowInsetsPadding(WindowInsets.navigationBars)
+                                    .padding(
+                                        start = 10.dp,
+                                        bottom = if (state.menuVisible) 124.dp else 28.dp,
+                                    ),
+                            )
+                        }
+                    }
                 }
 
                 AppBars(state = state)
@@ -1143,10 +1186,11 @@ private fun ReaderTranslationStatusPill(
     }
 
     val visible = status !is TranslationStatus.Idle && (!autoFades || !fadedOut)
-    val isBusy = status is TranslationStatus.Queued ||
+    val showProgressBar = status is TranslationStatus.Queued ||
         status is TranslationStatus.Detecting ||
         status is TranslationStatus.Translating ||
-        status is TranslationStatus.Rendering
+        status is TranslationStatus.Rendering ||
+        status is TranslationStatus.Unavailable
 
     val label = when (status) {
         TranslationStatus.Idle -> ""
@@ -1203,22 +1247,149 @@ private fun ReaderTranslationStatusPill(
             tonalElevation = 4.dp,
             modifier = if (clickable) Modifier.clickable(onClick = onClick) else Modifier,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier
+                    .width(IntrinsicSize.Max)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                if (isBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(12.dp),
-                        strokeWidth = 1.8.dp,
-                        color = contentColor,
-                    )
-                }
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelSmall,
                 )
+                if (showProgressBar) {
+                    val progressModifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                    val indicatorColor = if (status is TranslationStatus.Unavailable) {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                    val trackColor = contentColor.copy(alpha = 0.16f)
+                    val explicitProgress = status.progress
+                    if (explicitProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { explicitProgress.coerceIn(0f, 1f) },
+                            modifier = progressModifier,
+                            color = indicatorColor,
+                            trackColor = trackColor,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = progressModifier,
+                            color = indicatorColor,
+                            trackColor = trackColor,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderTranslationDebugOverlay(
+    entries: List<TranslationLogEntry>,
+    onClear: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val visibleEntries = remember(entries) { entries.takeLast(80) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(visibleEntries.lastOrNull()?.id) {
+        if (visibleEntries.isNotEmpty()) {
+            listState.scrollToItem(visibleEntries.lastIndex)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC121417),
+        contentColor = Color(0xFFE6E9EF),
+        modifier = modifier
+            .widthIn(min = 210.dp, max = 300.dp)
+            .heightIn(max = 175.dp),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${tachiyomi.presentation.core.i18n.stringResource(
+                        MR.strings.translation_debug_overlay_title,
+                    )} (${entries.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFB5C8FF),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onClear,
+                        modifier = Modifier.size(22.dp),
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.DeleteSweep,
+                            contentDescription = tachiyomi.presentation.core.i18n.stringResource(
+                                MR.strings.pref_translation_debug_clear,
+                            ),
+                            modifier = Modifier.size(14.dp),
+                            tint = Color(0xFFCFD5DF),
+                        )
+                    }
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.size(22.dp),
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Close,
+                            contentDescription = tachiyomi.presentation.core.i18n.stringResource(
+                                MR.strings.action_cancel,
+                            ),
+                            modifier = Modifier.size(14.dp),
+                            tint = Color(0xFFCFD5DF),
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = Color(0x33FFFFFF))
+            if (visibleEntries.isEmpty()) {
+                Text(
+                    text = tachiyomi.presentation.core.i18n.stringResource(
+                        MR.strings.pref_translation_debug_logs_empty,
+                    ),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                    color = Color(0xFF9AA3B2),
+                    modifier = Modifier.padding(vertical = 6.dp),
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.padding(top = 3.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(
+                        items = visibleEntries,
+                        key = { it.id },
+                    ) { item ->
+                        val lineColor = when (item.level) {
+                            TranslationLogLevel.ERROR -> Color(0xFFFF8A80)
+                            TranslationLogLevel.WARN -> Color(0xFFFFD180)
+                            TranslationLogLevel.INFO -> Color(0xFFE6E9EF)
+                            TranslationLogLevel.DEBUG -> Color(0xFFB0B8C5)
+                        }
+                        Text(
+                            text = item.formatLine(),
+                            fontSize = 9.5.sp,
+                            lineHeight = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = lineColor,
+                        )
+                    }
+                }
             }
         }
     }

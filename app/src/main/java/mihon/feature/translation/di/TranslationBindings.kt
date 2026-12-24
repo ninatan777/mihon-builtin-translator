@@ -10,9 +10,11 @@ import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.json.Json
 import mihon.core.metro.AppCoroutineScope
+import mihon.core.metro.IsDebugBuild
 import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.translator.FallbackTranslator
 import mihon.feature.translation.data.translator.LocalFallbackTranslatorStub
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
@@ -27,15 +29,33 @@ object TranslationBindings {
 
     @Provides
     @SingleIn(AppScope::class)
+    fun providesTranslationDebugLogger(
+        context: Context,
+        preferences: TranslationPreferences,
+        @AppCoroutineScope scope: CoroutineScope,
+        @IsDebugBuild isDebugBuild: Boolean,
+    ): TranslationDebugLogger {
+        return TranslationDebugLogger(
+            context = context,
+            preferences = preferences,
+            parentScope = scope,
+            isDebugBuild = isDebugBuild,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
     fun providesTranslationCache(
         context: Context,
         json: Json,
         @AppCoroutineScope scope: CoroutineScope,
+        debugLogger: TranslationDebugLogger,
     ): TranslationCache {
         return TranslationCache(
             context = context,
             json = json,
             scope = scope,
+            debugLogger = debugLogger,
         )
     }
 
@@ -45,6 +65,7 @@ object TranslationBindings {
         networkHelper: NetworkHelper,
         json: Json,
         preferences: TranslationPreferences,
+        debugLogger: TranslationDebugLogger,
     ): OpenAiCompatibleTranslator {
         val apiClient = networkHelper.client.newBuilder()
             .apply { interceptors().removeAll { it is CloudflareInterceptor } }
@@ -55,6 +76,7 @@ object TranslationBindings {
             client = apiClient,
             json = json,
             preferences = preferences,
+            debugLogger = debugLogger,
         )
     }
 
@@ -64,11 +86,13 @@ object TranslationBindings {
         preferences: TranslationPreferences,
         cloudTranslator: OpenAiCompatibleTranslator,
         localTranslator: LocalFallbackTranslatorStub,
+        debugLogger: TranslationDebugLogger,
     ): FallbackTranslator {
         return FallbackTranslator(
             preferences = preferences,
             cloudTranslator = cloudTranslator,
             localTranslator = localTranslator,
+            debugLogger = debugLogger,
         )
     }
 
@@ -87,6 +111,7 @@ object TranslationBindings {
         imageTypesetter: ImageTypesetter,
         cache: TranslationCache,
         preferences: TranslationPreferences,
+        debugLogger: TranslationDebugLogger,
         @AppCoroutineScope appScope: CoroutineScope,
     ): TranslationCoordinator {
         return TranslationCoordinator(
@@ -97,6 +122,7 @@ object TranslationBindings {
             cache = cache,
             preferences = preferences,
             parentScope = appScope,
+            debugLogger = debugLogger,
         )
     }
 }

@@ -4,6 +4,9 @@ import androidx.compose.runtime.Immutable
 
 @Immutable
 sealed interface TranslationStatus {
+    val progress: Float?
+        get() = null
+
     enum class UnavailableReason {
         OCR_MODELS_PENDING,
         LOCAL_MODEL_PENDING,
@@ -15,6 +18,7 @@ sealed interface TranslationStatus {
     data class Translating(
         val engineLabel: String,
         val isLocalFallback: Boolean = false,
+        override val progress: Float? = null,
     ) : TranslationStatus
     data object Rendering : TranslationStatus
     data object NoText : TranslationStatus
@@ -25,6 +29,7 @@ sealed interface TranslationStatus {
     data class Unavailable(
         val reason: String = "",
         val kind: UnavailableReason = UnavailableReason.OCR_MODELS_PENDING,
+        override val progress: Float? = null,
     ) : TranslationStatus
     data class Error(
         val message: String,

@@ -3,6 +3,7 @@ package mihon.feature.translation.data
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import eu.kanade.tachiyomi.BuildConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -87,6 +88,21 @@ class TranslationPreferences(
     val fontScale: Preference<Float> = preferenceStore.getFloat(
         "translation_font_scale",
         DEFAULT_FONT_SCALE,
+    )
+
+    val debugLogEnabled: Preference<Boolean> = preferenceStore.getBoolean(
+        "translation_debug_log_enabled",
+        BuildConfig.DEBUG,
+    )
+
+    val debugLogOverlayEnabled: Preference<Boolean> = preferenceStore.getBoolean(
+        "translation_debug_log_overlay_enabled",
+        false,
+    )
+
+    val debugLogDirUri: Preference<String> = preferenceStore.getString(
+        "translation_debug_log_dir_uri",
+        "",
     )
 
     private val statsPagesTranslated: Preference<Long> = preferenceStore.getLong(

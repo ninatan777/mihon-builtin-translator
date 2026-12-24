@@ -997,4 +997,21 @@
     <string name="translation_error_local_model_unavailable">本地 Sakura-1.5B 离线模型尚未安装（将在 M3 提供）</string>
     <string name="translation_error_http">请求失败（HTTP %1$d）</string>
     <string name="translation_error_unknown">翻译请求失败，请检查接口配置</string>
+    <string name="pref_translation_debug_category">调试日志（测试版）</string>
+    <string name="pref_translation_debug_enable">记录翻译调试日志</string>
+    <string name="pref_translation_debug_enable_summary">实时记录翻译流水线各阶段耗时与状态并写入按日日志文件（自动脱敏 API Key）</string>
+    <string name="pref_translation_debug_overlay">阅读器内显示实时日志浮窗</string>
+    <string name="pref_translation_debug_overlay_summary">阅读开启翻译的章节时，在角落显示半透明实时日志面板</string>
+    <string name="pref_translation_debug_log_dir">日志保存目录</string>
+    <string name="pref_translation_debug_log_dir_default">默认目录（%1$s）</string>
+    <string name="pref_translation_debug_log_dir_reset">恢复默认日志保存目录</string>
+    <string name="pref_translation_debug_log_dir_reset_done">已恢复默认日志保存目录</string>
+    <string name="pref_translation_debug_view_logs">查看实时翻译日志</string>
+    <string name="pref_translation_debug_view_logs_summary">当前内存已缓存 %1$d 条日志</string>
+    <string name="pref_translation_debug_logs_empty">暂无翻译调试日志</string>
+    <string name="pref_translation_debug_copy_all">全部复制</string>
+    <string name="pref_translation_debug_copied">已复制全部翻译调试日志</string>
+    <string name="pref_translation_debug_clear">清空</string>
+    <string name="pref_translation_debug_cleared">已清空内存调试日志</string>
+    <string name="translation_debug_overlay_title">翻译调试日志</string>
 </resources>

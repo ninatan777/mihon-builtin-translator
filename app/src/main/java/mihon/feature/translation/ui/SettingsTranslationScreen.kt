@@ -1,10 +1,20 @@
 package mihon.feature.translation.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextObfuscationMode
@@ -21,6 +31,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,14 +43,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.getSystemService
+import com.hippo.unifile.UniFile
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.screen.SearchableSettings
 import eu.kanade.presentation.more.settings.widget.PrefsHorizontalPadding
 import eu.kanade.presentation.more.settings.widget.PrefsVerticalPadding
 import eu.kanade.presentation.more.settings.widget.TitleFontSize
+import eu.kanade.tachiyomi.BuildConfig
+import eu.kanade.tachiyomi.util.system.launchOrToast
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -48,6 +65,8 @@ import logcat.LogPriority
 import mihon.app.di.appGraph
 import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.debug.TranslationDebugLogger
+import mihon.feature.translation.data.debug.TranslationLogLevel
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TranslationEngineMode
@@ -79,66 +98,82 @@ data object SettingsTranslationScreen : SearchableSettings {
         val translationPreferences = remember { graph.translationPreferences }
         val translationCache = remember { graph.translationCache }
         val cloudTranslator = remember { graph.openAiCompatibleTranslator }
+        val debugLogger = remember { graph.translationDebugLogger }
 
-        return listOf(
-            Preference.PreferenceItem.SwitchPreference(
-                preference = translationPreferences.enabledByDefault,
-                title = stringResource(MR.strings.pref_translation_enable_by_default),
-                subtitle = stringResource(MR.strings.pref_translation_enable_by_default_summary),
-            ),
-            Preference.PreferenceItem.SwitchPreference(
-                preference = translationPreferences.autoEnableForJapaneseSources,
-                title = stringResource(MR.strings.pref_translation_auto_enable_ja),
-                subtitle = stringResource(MR.strings.pref_translation_auto_enable_ja_summary),
-            ),
-            Preference.PreferenceItem.SliderPreference(
-                preference = translationPreferences.preloadPages,
-                valueRange = TranslationPreferences.MIN_PRELOAD_PAGES..TranslationPreferences.MAX_PRELOAD_PAGES,
-                title = stringResource(MR.strings.pref_translation_preload_pages),
-                valueText = { count ->
-                    if (count == 0) {
-                        stringResource(MR.strings.pref_translation_preload_pages_off)
-                    } else {
-                        stringResource(MR.strings.pref_translation_preload_pages_value, count)
-                    }
-                },
-            ),
-            Preference.PreferenceItem.ListPreference(
-                preference = translationPreferences.engineMode,
-                entries = mapOf(
-                    TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK to
-                        stringResource(MR.strings.pref_translation_engine_cloud_with_fallback),
-                    TranslationEngineMode.CLOUD_ONLY to
-                        stringResource(MR.strings.pref_translation_engine_cloud_only),
-                    TranslationEngineMode.LOCAL_ONLY to
-                        stringResource(MR.strings.pref_translation_engine_local_only),
+        return buildList {
+            add(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = translationPreferences.enabledByDefault,
+                    title = stringResource(MR.strings.pref_translation_enable_by_default),
+                    subtitle = stringResource(MR.strings.pref_translation_enable_by_default_summary),
                 ),
-                title = stringResource(MR.strings.pref_translation_engine_mode),
-            ),
-            Preference.PreferenceItem.ListPreference(
-                preference = translationPreferences.translationStyle,
-                entries = mapOf(
-                    TranslationStyle.NATURAL to stringResource(MR.strings.pref_translation_style_natural),
-                    TranslationStyle.MILD_CLEAN to stringResource(MR.strings.pref_translation_style_mild_clean),
+            )
+            add(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = translationPreferences.autoEnableForJapaneseSources,
+                    title = stringResource(MR.strings.pref_translation_auto_enable_ja),
+                    subtitle = stringResource(MR.strings.pref_translation_auto_enable_ja_summary),
                 ),
-                title = stringResource(MR.strings.pref_translation_style),
-            ),
-            Preference.PreferenceItem.ListPreference(
-                preference = translationPreferences.sfxMode,
-                entries = mapOf(
-                    SfxTranslationMode.TRANSLATE_ALL to
-                        stringResource(MR.strings.pref_translation_sfx_translate_all),
-                    SfxTranslationMode.SPEECH_ONLY_KEEP_SFX to
-                        stringResource(MR.strings.pref_translation_sfx_speech_only),
-                    SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE to
-                        stringResource(MR.strings.pref_translation_sfx_floating_outline),
+            )
+            add(
+                Preference.PreferenceItem.SliderPreference(
+                    preference = translationPreferences.preloadPages,
+                    valueRange = TranslationPreferences.MIN_PRELOAD_PAGES..TranslationPreferences.MAX_PRELOAD_PAGES,
+                    title = stringResource(MR.strings.pref_translation_preload_pages),
+                    valueText = { count ->
+                        if (count == 0) {
+                            stringResource(MR.strings.pref_translation_preload_pages_off)
+                        } else {
+                            stringResource(MR.strings.pref_translation_preload_pages_value, count)
+                        }
+                    },
                 ),
-                title = stringResource(MR.strings.pref_translation_sfx_mode),
-            ),
-            getFontScalePreference(translationPreferences),
-            getCloudApiGroup(translationPreferences, cloudTranslator),
-            getStorageAndModelsGroup(translationPreferences, translationCache),
-        )
+            )
+            add(
+                Preference.PreferenceItem.ListPreference(
+                    preference = translationPreferences.engineMode,
+                    entries = mapOf(
+                        TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK to
+                            stringResource(MR.strings.pref_translation_engine_cloud_with_fallback),
+                        TranslationEngineMode.CLOUD_ONLY to
+                            stringResource(MR.strings.pref_translation_engine_cloud_only),
+                        TranslationEngineMode.LOCAL_ONLY to
+                            stringResource(MR.strings.pref_translation_engine_local_only),
+                    ),
+                    title = stringResource(MR.strings.pref_translation_engine_mode),
+                ),
+            )
+            add(
+                Preference.PreferenceItem.ListPreference(
+                    preference = translationPreferences.translationStyle,
+                    entries = mapOf(
+                        TranslationStyle.NATURAL to stringResource(MR.strings.pref_translation_style_natural),
+                        TranslationStyle.MILD_CLEAN to stringResource(MR.strings.pref_translation_style_mild_clean),
+                    ),
+                    title = stringResource(MR.strings.pref_translation_style),
+                ),
+            )
+            add(
+                Preference.PreferenceItem.ListPreference(
+                    preference = translationPreferences.sfxMode,
+                    entries = mapOf(
+                        SfxTranslationMode.TRANSLATE_ALL to
+                            stringResource(MR.strings.pref_translation_sfx_translate_all),
+                        SfxTranslationMode.SPEECH_ONLY_KEEP_SFX to
+                            stringResource(MR.strings.pref_translation_sfx_speech_only),
+                        SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE to
+                            stringResource(MR.strings.pref_translation_sfx_floating_outline),
+                    ),
+                    title = stringResource(MR.strings.pref_translation_sfx_mode),
+                ),
+            )
+            add(getFontScalePreference(translationPreferences))
+            add(getCloudApiGroup(translationPreferences, cloudTranslator))
+            add(getStorageAndModelsGroup(translationPreferences, translationCache))
+            if (BuildConfig.DEBUG) {
+                add(getDebugLogGroup(translationPreferences, debugLogger))
+            }
+        }
     }
 
     @Composable
@@ -372,6 +407,86 @@ data object SettingsTranslationScreen : SearchableSettings {
         )
     }
 
+    @Composable
+    private fun getDebugLogGroup(
+        translationPreferences: TranslationPreferences,
+        debugLogger: TranslationDebugLogger,
+    ): Preference.PreferenceGroup {
+        val context = LocalContext.current
+        val debugLogEnabled by translationPreferences.debugLogEnabled.collectAsState()
+        val debugLogDirUri by translationPreferences.debugLogDirUri.collectAsState()
+        val logEntries by debugLogger.entries.collectAsState()
+        var showLogsDialog by remember { mutableStateOf(false) }
+
+        val pickLogDirectory = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocumentTree(),
+        ) { uri ->
+            if (uri != null) {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                try {
+                    context.contentResolver.takePersistableUriPermission(uri, flags)
+                } catch (e: SecurityException) {
+                    logcat(LogPriority.ERROR, e)
+                    context.toast(MR.strings.file_picker_uri_permission_unsupported)
+                }
+                UniFile.fromUri(context, uri)?.let { folder ->
+                    translationPreferences.debugLogDirUri.set(folder.uri.toString())
+                }
+            }
+        }
+
+        val locationInfo = remember(debugLogDirUri) { debugLogger.currentLogLocationInfo() }
+        val locationSubtitle = if (locationInfo.isCustom) {
+            locationInfo.path
+        } else {
+            stringResource(MR.strings.pref_translation_debug_log_dir_default, locationInfo.path)
+        }
+
+        if (showLogsDialog) {
+            RealtimeDebugLogsDialog(
+                debugLogger = debugLogger,
+                onDismissRequest = { showLogsDialog = false },
+            )
+        }
+
+        return Preference.PreferenceGroup(
+            title = stringResource(MR.strings.pref_translation_debug_category),
+            preferenceItems = listOf(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = translationPreferences.debugLogEnabled,
+                    title = stringResource(MR.strings.pref_translation_debug_enable),
+                    subtitle = stringResource(MR.strings.pref_translation_debug_enable_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = translationPreferences.debugLogOverlayEnabled,
+                    title = stringResource(MR.strings.pref_translation_debug_overlay),
+                    subtitle = stringResource(MR.strings.pref_translation_debug_overlay_summary),
+                    visible = debugLogEnabled,
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_debug_log_dir),
+                    subtitle = locationSubtitle,
+                    visible = debugLogEnabled,
+                    onClick = { pickLogDirectory.launchOrToast(context, null) },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_debug_log_dir_reset),
+                    visible = debugLogEnabled && debugLogDirUri.isNotBlank(),
+                    onClick = {
+                        translationPreferences.debugLogDirUri.set("")
+                        context.toast(MR.strings.pref_translation_debug_log_dir_reset_done)
+                    },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_debug_view_logs),
+                    subtitle = stringResource(MR.strings.pref_translation_debug_view_logs_summary, logEntries.size),
+                    onClick = { showLogsDialog = true },
+                ),
+            ),
+        )
+    }
+
     private fun maskApiKey(key: String): String {
         val trimmed = key.trim()
         if (trimmed.length <= 8) return "••••••••"
@@ -516,4 +631,90 @@ private fun OnDeviceModelSlotsCard() {
             }
         }
     }
+}
+
+@Composable
+private fun RealtimeDebugLogsDialog(
+    debugLogger: TranslationDebugLogger,
+    onDismissRequest: () -> Unit,
+) {
+    val context = LocalContext.current
+    val entries by debugLogger.entries.collectAsState()
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(entries.lastOrNull()?.id) {
+        if (entries.isNotEmpty()) {
+            listState.scrollToItem(entries.lastIndex)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = {
+            Text("${stringResource(MR.strings.pref_translation_debug_view_logs)} (${entries.size})")
+        },
+        text = {
+            if (entries.isEmpty()) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_debug_logs_empty),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(
+                        items = entries,
+                        key = { it.id },
+                    ) { item ->
+                        val color = when (item.level) {
+                            TranslationLogLevel.ERROR -> MaterialTheme.colorScheme.error
+                            TranslationLogLevel.WARN -> MaterialTheme.colorScheme.tertiary
+                            TranslationLogLevel.INFO -> MaterialTheme.colorScheme.onSurface
+                            TranslationLogLevel.DEBUG -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            text = item.formatLine(),
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = color,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (entries.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            val clipboard = context.getSystemService<ClipboardManager>()
+                            val text = debugLogger.formatAllEntries()
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("translation_debug_logs", text))
+                            context.toast(MR.strings.pref_translation_debug_copied)
+                        },
+                    ) {
+                        Text(stringResource(MR.strings.pref_translation_debug_copy_all))
+                    }
+                    TextButton(
+                        onClick = {
+                            debugLogger.clearLogs()
+                            context.toast(MR.strings.pref_translation_debug_cleared)
+                        },
+                    ) {
+                        Text(stringResource(MR.strings.pref_translation_debug_clear))
+                    }
+                }
+                TextButton(onClick = onDismissRequest) {
+                    Text(stringResource(MR.strings.action_ok))
+                }
+            }
+        },
+    )
 }

@@ -13,6 +13,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.vision.TypesetterLayout.BackingStyle
 import mihon.feature.translation.data.vision.TypesetterLayout.TextLayoutPlan
 import mihon.feature.translation.domain.engine.ImageTypesetter
@@ -20,11 +21,14 @@ import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TextBlock
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.time.TimeSource
 
 @Inject
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
-class CanvasTypesetter : ImageTypesetter {
+class CanvasTypesetter(
+    private val debugLogger: TranslationDebugLogger? = null,
+) : ImageTypesetter {
 
     override suspend fun render(
         original: Bitmap,
@@ -32,6 +36,7 @@ class CanvasTypesetter : ImageTypesetter {
         fontScale: Float,
         sfxMode: SfxTranslationMode,
     ): Bitmap = withContext(Dispatchers.Default) {
+        val mark = TimeSource.Monotonic.markNow()
         val output = original.copy(Bitmap.Config.ARGB_8888, true)
             ?: return@withContext original
         val renderable = blocks.filter { TypesetterLayout.shouldRenderBlock(it, sfxMode) }
@@ -94,6 +99,10 @@ class CanvasTypesetter : ImageTypesetter {
             )
         }
 
+        debugLogger?.debug("TYPESET") {
+            "Rendered ${renderable.size} blocks on ${imageWidth}x$imageHeight " +
+                "fontScale=$fontScale sfx=$sfxMode in ${mark.elapsedNow().inWholeMilliseconds}ms"
+        }
         output
     }
 

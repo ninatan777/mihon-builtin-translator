@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.translator.FallbackTranslator
 import mihon.feature.translation.domain.engine.ImageTypesetter
 import mihon.feature.translation.domain.engine.OcrEngine
@@ -51,6 +52,7 @@ class TranslationCoordinator(
     private val decodeBitmap: (ByteArray) -> Bitmap? = ::defaultDecodeBitmap,
     private val encodeBitmap: (Bitmap) -> ByteArray = ::defaultEncodeBitmap,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val debugLogger: TranslationDebugLogger? = null,
 ) {
 
     private val coordinatorScope = CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + dispatcher)
@@ -109,6 +111,9 @@ class TranslationCoordinator(
         }
 
         val windowKeys = targetRequests.mapTo(HashSet()) { it.key }
+        debugLogger?.debug(STAGE, pageNumber = currentIndex + 1) {
+            "Schedule window pages=${currentIndex + 1}..${endIndex + 1} mangaId=${mangaId ?: -1}"
+        }
         coordinatorScope.launch {
             queueMutex.withLock {
                 val staleKeys = pendingQueue.keys.filter { it !in windowKeys }
@@ -155,6 +160,9 @@ class TranslationCoordinator(
     ) {
         val targetPage = page.translationTarget
         val key = pageKeyOf(targetPage)
+        debugLogger?.info(STAGE, pageNumber = targetPage.number) {
+            "Retranslate requested forceLocal=$forceLocal"
+        }
         coordinatorScope.launch {
             queueMutex.withLock {
                 if (activeKey == key) {
@@ -213,10 +221,14 @@ class TranslationCoordinator(
         val newValue = !target.showOriginalOverride
         target.showOriginalOverride = newValue
         target.bumpTranslationRevision()
+        debugLogger?.debug(STAGE, pageNumber = target.number) {
+            "Toggled showOriginal=$newValue"
+        }
         return newValue
     }
 
     fun cancelAll() {
+        debugLogger?.debug(STAGE) { "Cancelling all queued/active translation jobs" }
         coordinatorScope.launch {
             queueMutex.withLock {
                 for (request in pendingQueue.values) {
@@ -268,6 +280,9 @@ class TranslationCoordinator(
                         throw e
                     } catch (e: Exception) {
                         logcat(LogPriority.ERROR, e) { "Unexpected translation pipeline error" }
+                        debugLogger?.error(STAGE, pageNumber = next.page.number) {
+                            "Pipeline exception: ${e.javaClass.simpleName} ${e.message}"
+                        }
                         next.page.translationStateFlow.value = TranslationStatus.Error(
                             message = e.message ?: "Translation failed",
                         )
@@ -321,6 +336,9 @@ class TranslationCoordinator(
             if (cachedRendered != null && cachedRendered.exists()) {
                 val cachedMeta = cache.getMeta(imageHash, configFingerprint)
                 cachedMeta?.let { recordDialogueHistory(request.key, it.blocks) }
+                debugLogger?.info(STAGE, pageNumber = page.number) {
+                    "Rendered cache hit hash=${imageHash.take(10)} engine=${cachedMeta?.engineUsed ?: "Cached"}"
+                }
                 installRenderedFile(
                     page = page,
                     file = cachedRendered,
@@ -336,12 +354,18 @@ class TranslationCoordinator(
                 val renderableBlocks = filterBlocksForSfxMode(cachedMeta.blocks, sfxMode)
                     .filter { it.translatedText.isNotBlank() }
                 if (renderableBlocks.isEmpty()) {
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "Meta cache hit with 0 renderable blocks -> NoText"
+                    }
                     page.translatedStream = null
                     page.translationStateFlow.value = TranslationStatus.NoText
                     page.bumpTranslationRevision()
                     return@withContext
                 }
 
+                debugLogger?.info(STAGE, pageNumber = page.number) {
+                    "Meta cache hit -> re-typesetting ${renderableBlocks.size} blocks (render=$renderFingerprint)"
+                }
                 page.translationStateFlow.value = TranslationStatus.Rendering
                 val originalBitmap = decodeBitmap(originalBytes) ?: run {
                     page.translationStateFlow.value = TranslationStatus.Error("Failed to decode page bitmap")
@@ -367,6 +391,9 @@ class TranslationCoordinator(
         }
 
         if (!textDetector.isAvailable || !ocrEngine.isAvailable) {
+            debugLogger?.info(STAGE, pageNumber = page.number) {
+                "Vision engines unavailable (detector=${textDetector.isAvailable}, ocr=${ocrEngine.isAvailable})"
+            }
             page.translationStateFlow.value = TranslationStatus.Unavailable(
                 reason = OCR_MODELS_PENDING_REASON,
                 kind = TranslationStatus.UnavailableReason.OCR_MODELS_PENDING,
@@ -374,6 +401,7 @@ class TranslationCoordinator(
             return@withContext
         }
 
+        debugLogger?.debug(STAGE, pageNumber = page.number) { "Detecting text (hash=${imageHash.take(10)})" }
         page.translationStateFlow.value = TranslationStatus.Detecting
         val originalBitmap = decodeBitmap(originalBytes) ?: run {
             page.translationStateFlow.value = TranslationStatus.Error("Failed to decode page bitmap")
@@ -387,6 +415,7 @@ class TranslationCoordinator(
                 sfxMode = sfxMode,
             )
             if (detectedBlocks.isEmpty()) {
+                debugLogger?.info(STAGE, pageNumber = page.number) { "Detector returned 0 blocks -> NoText" }
                 cache.putMeta(
                     imageHash = imageHash,
                     configFingerprint = configFingerprint,
@@ -405,6 +434,7 @@ class TranslationCoordinator(
             val recognizedBlocks = ocrEngine.recognize(originalBitmap, detectedBlocks)
                 .filter { it.originalText.isNotBlank() }
             if (recognizedBlocks.isEmpty()) {
+                debugLogger?.info(STAGE, pageNumber = page.number) { "OCR returned 0 non-blank blocks -> NoText" }
                 cache.putMeta(
                     imageHash = imageHash,
                     configFingerprint = configFingerprint,
@@ -458,6 +488,9 @@ class TranslationCoordinator(
 
             when (batchResult) {
                 is TranslationBatchResult.Failure -> {
+                    debugLogger?.warn(STAGE, pageNumber = page.number) {
+                        "Translation failed: ${batchResult.error.javaClass.simpleName} (${batchResult.error.message})"
+                    }
                     when (val error = batchResult.error) {
                         is TranslationFailure.LocalModelUnavailable -> {
                             page.translationStateFlow.value = TranslationStatus.Unavailable(
@@ -515,6 +548,10 @@ class TranslationCoordinator(
                         engineUsed = batchResult.engineUsed,
                         isLocalFallback = batchResult.isLocalFallback,
                     )
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "Page ready engine=${batchResult.engineUsed} local=${batchResult.isLocalFallback} " +
+                            "blocks=${translatedBlocks.size}"
+                    }
                 }
             }
         } finally {
@@ -615,6 +652,7 @@ class TranslationCoordinator(
     }
 
     companion object {
+        private const val STAGE = "COORD"
         const val OCR_MODELS_PENDING_REASON = "OCR models pending (M2)"
         private const val LOCAL_ENGINE_LABEL = "Sakura-1.5B (Local)"
         private const val MAX_CONTEXT_LINES_PER_PAGE = 6

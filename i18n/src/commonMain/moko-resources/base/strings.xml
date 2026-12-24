@@ -1194,4 +1194,21 @@
     <string name="translation_error_local_model_unavailable">Local Sakura-1.5B model is not installed yet (M3)</string>
     <string name="translation_error_http">Request failed (HTTP %1$d)</string>
     <string name="translation_error_unknown">Translation request failed</string>
+    <string name="pref_translation_debug_category">Debug logs (Debug build)</string>
+    <string name="pref_translation_debug_enable">Enable translation debug logging</string>
+    <string name="pref_translation_debug_enable_summary">Record realtime pipeline events and save daily log files (API keys redacted)</string>
+    <string name="pref_translation_debug_overlay">Show realtime log overlay in reader</string>
+    <string name="pref_translation_debug_overlay_summary">Display a compact live log panel in the corner while reading</string>
+    <string name="pref_translation_debug_log_dir">Log save location</string>
+    <string name="pref_translation_debug_log_dir_default">Default (%1$s)</string>
+    <string name="pref_translation_debug_log_dir_reset">Reset log save location to default</string>
+    <string name="pref_translation_debug_log_dir_reset_done">Log save location reset to default</string>
+    <string name="pref_translation_debug_view_logs">View realtime logs</string>
+    <string name="pref_translation_debug_view_logs_summary">%1$d log entries buffered</string>
+    <string name="pref_translation_debug_logs_empty">No translation debug logs recorded yet</string>
+    <string name="pref_translation_debug_copy_all">Copy all</string>
+    <string name="pref_translation_debug_copied">Translation debug logs copied to clipboard</string>
+    <string name="pref_translation_debug_clear">Clear</string>
+    <string name="pref_translation_debug_cleared">Translation debug logs cleared</string>
+    <string name="translation_debug_overlay_title">Translation debug</string>
 </resources>
