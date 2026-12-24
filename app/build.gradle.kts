@@ -37,8 +37,8 @@ android {
     defaultConfig {
         applicationId = "app.mihon.translator"
 
-        versionCode = 40
-        versionName = "0.21.3.1"
+        versionCode = 41
+        versionName = "0.21.3.2"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
