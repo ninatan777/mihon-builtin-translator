@@ -6,5 +6,9 @@ import mihon.feature.translation.domain.model.TextBlock
 interface OcrEngine {
     val isAvailable: Boolean
 
-    suspend fun recognize(bitmap: Bitmap, blocks: List<TextBlock>): List<TextBlock>
+    suspend fun recognize(
+        bitmap: Bitmap,
+        blocks: List<TextBlock>,
+        onProgress: ((Float) -> Unit)? = null,
+    ): List<TextBlock>
 }

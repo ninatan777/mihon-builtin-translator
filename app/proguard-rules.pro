@@ -91,3 +91,7 @@
     public <init>();
     public void destroy();
 }
+
+# ONNX Runtime JNI bindings
+-keep class ai.onnxruntime.** { *; }
+-keep interface ai.onnxruntime.** { *; }

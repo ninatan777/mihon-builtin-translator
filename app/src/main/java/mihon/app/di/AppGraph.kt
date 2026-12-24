@@ -47,6 +47,7 @@ import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
+import mihon.feature.translation.data.model.TranslationModelManager
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.di.TranslationBindings
 import nl.adaptivity.xmlutil.serialization.XML
@@ -116,6 +117,7 @@ interface AppGraph : ViewModelGraph {
     val translationCoordinator: TranslationCoordinator
     val openAiCompatibleTranslator: OpenAiCompatibleTranslator
     val translationDebugLogger: TranslationDebugLogger
+    val translationModelManager: TranslationModelManager
 
     val json: Json
     val protoBuf: ProtoBuf

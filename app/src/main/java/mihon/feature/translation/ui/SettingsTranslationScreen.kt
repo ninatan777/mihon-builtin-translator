@@ -2,9 +2,12 @@ package mihon.feature.translation.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,13 +24,17 @@ import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,6 +48,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -67,6 +75,10 @@ import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.debug.TranslationLogLevel
+import mihon.feature.translation.data.model.ModelErrorKind
+import mihon.feature.translation.data.model.ModelInstallState
+import mihon.feature.translation.data.model.TranslationModelId
+import mihon.feature.translation.data.model.TranslationModelManager
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TranslationEngineMode
@@ -75,6 +87,7 @@ import mihon.feature.translation.domain.model.TranslationStyle
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.roundedfilled.Visibility
 import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
@@ -97,6 +110,7 @@ data object SettingsTranslationScreen : SearchableSettings {
         val graph = remember { context.appGraph }
         val translationPreferences = remember { graph.translationPreferences }
         val translationCache = remember { graph.translationCache }
+        val modelManager = remember { graph.translationModelManager }
         val cloudTranslator = remember { graph.openAiCompatibleTranslator }
         val debugLogger = remember { graph.translationDebugLogger }
 
@@ -169,7 +183,7 @@ data object SettingsTranslationScreen : SearchableSettings {
             )
             add(getFontScalePreference(translationPreferences))
             add(getCloudApiGroup(translationPreferences, cloudTranslator))
-            add(getStorageAndModelsGroup(translationPreferences, translationCache))
+            add(getStorageAndModelsGroup(translationPreferences, translationCache, modelManager))
             if (BuildConfig.DEBUG) {
                 add(getDebugLogGroup(translationPreferences, debugLogger))
             }
@@ -339,6 +353,7 @@ data object SettingsTranslationScreen : SearchableSettings {
     private fun getStorageAndModelsGroup(
         translationPreferences: TranslationPreferences,
         translationCache: TranslationCache,
+        modelManager: TranslationModelManager,
     ): Preference.PreferenceGroup {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
@@ -350,6 +365,30 @@ data object SettingsTranslationScreen : SearchableSettings {
         var cacheRefreshCounter by remember { mutableIntStateOf(0) }
         val cacheReadableSize by produceState("", cacheRefreshCounter) {
             value = translationCache.readableSize()
+        }
+
+        val mirrorBaseUrl by translationPreferences.modelMirrorBaseUrl.collectAsState()
+        var showMirrorDialog by remember { mutableStateOf(false) }
+
+        if (showMirrorDialog) {
+            ModelMirrorEditDialog(
+                initialUrl = mirrorBaseUrl,
+                onConfirm = { newUrl ->
+                    translationPreferences.modelMirrorBaseUrl.set(newUrl)
+                    showMirrorDialog = false
+                },
+                onDismissRequest = { showMirrorDialog = false },
+            )
+        }
+
+        val normalizedMirror = mirrorBaseUrl.trim().trimEnd('/')
+        val mirrorSubtitle = when (normalizedMirror) {
+            "", TranslationPreferences.DEFAULT_MODEL_MIRROR_URL ->
+                stringResource(MR.strings.pref_translation_model_mirror_hf_mirror)
+            TranslationPreferences.OFFICIAL_HF_BASE_URL ->
+                stringResource(MR.strings.pref_translation_model_mirror_official)
+            else ->
+                stringResource(MR.strings.pref_translation_model_mirror_custom_summary, normalizedMirror)
         }
 
         val modelsTitle = stringResource(MR.strings.pref_translation_models_card_title)
@@ -398,10 +437,15 @@ data object SettingsTranslationScreen : SearchableSettings {
                         }
                     },
                 ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_model_mirror),
+                    subtitle = mirrorSubtitle,
+                    onClick = { showMirrorDialog = true },
+                ),
                 Preference.PreferenceItem.CustomPreference(
                     title = modelsTitle,
                 ) {
-                    OnDeviceModelSlotsCard()
+                    OnDeviceModelSlotsCard(modelManager = modelManager)
                 },
             ),
         )
@@ -591,8 +635,167 @@ private fun GlossaryEditDialog(
     )
 }
 
+private enum class MirrorPreset {
+    HF_MIRROR,
+    OFFICIAL,
+    CUSTOM,
+}
+
 @Composable
-private fun OnDeviceModelSlotsCard() {
+private fun ModelMirrorEditDialog(
+    initialUrl: String,
+    onConfirm: (String) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    val context = LocalContext.current
+    val normalizedInitial = initialUrl.trim().trimEnd('/')
+    val initialPreset = when (normalizedInitial) {
+        "", TranslationPreferences.DEFAULT_MODEL_MIRROR_URL -> MirrorPreset.HF_MIRROR
+        TranslationPreferences.OFFICIAL_HF_BASE_URL -> MirrorPreset.OFFICIAL
+        else -> MirrorPreset.CUSTOM
+    }
+
+    var selectedPreset by remember { mutableStateOf(initialPreset) }
+    val customUrlFieldState = rememberTextFieldState(
+        if (initialPreset == MirrorPreset.CUSTOM) normalizedInitial else initialUrl,
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = { Text(stringResource(MR.strings.pref_translation_model_mirror)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_model_mirror_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                MirrorOptionRow(
+                    selected = selectedPreset == MirrorPreset.HF_MIRROR,
+                    label = stringResource(MR.strings.pref_translation_model_mirror_hf_mirror),
+                    onClick = { selectedPreset = MirrorPreset.HF_MIRROR },
+                )
+                MirrorOptionRow(
+                    selected = selectedPreset == MirrorPreset.OFFICIAL,
+                    label = stringResource(MR.strings.pref_translation_model_mirror_official),
+                    onClick = { selectedPreset = MirrorPreset.OFFICIAL },
+                )
+                MirrorOptionRow(
+                    selected = selectedPreset == MirrorPreset.CUSTOM,
+                    label = stringResource(MR.strings.pref_translation_model_mirror_custom),
+                    onClick = { selectedPreset = MirrorPreset.CUSTOM },
+                )
+                if (selectedPreset == MirrorPreset.CUSTOM) {
+                    OutlinedTextField(
+                        state = customUrlFieldState,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Done,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val resolved = when (selectedPreset) {
+                        MirrorPreset.HF_MIRROR -> TranslationPreferences.DEFAULT_MODEL_MIRROR_URL
+                        MirrorPreset.OFFICIAL -> TranslationPreferences.OFFICIAL_HF_BASE_URL
+                        MirrorPreset.CUSTOM -> customUrlFieldState.text.toString().trim().trimEnd('/')
+                    }
+                    val parsed = resolved.toHttpUrlOrNull()
+                    if (parsed == null || (parsed.scheme != "http" && parsed.scheme != "https")) {
+                        context.toast(MR.strings.pref_translation_cloud_base_url_invalid)
+                    } else {
+                        onConfirm(resolved)
+                    }
+                },
+            ) {
+                Text(stringResource(MR.strings.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(stringResource(MR.strings.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun MirrorOptionRow(
+    selected: Boolean,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(
+            selected = selected,
+            onClick = onClick,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(start = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun OnDeviceModelSlotsCard(
+    modelManager: TranslationModelManager,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val modelStates by modelManager.states.collectAsState()
+
+    var pendingImportModelId by remember { mutableStateOf<TranslationModelId?>(null) }
+    val importModelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val targetId = pendingImportModelId
+        pendingImportModelId = null
+        if (uri != null && targetId != null) {
+            val _ = modelManager.importModelFromUri(targetId, uri.toString())
+        }
+    }
+
+    val allEntries = TranslationModelId.entries
+    val installedCount = allEntries.count { modelStates[it] is ModelInstallState.Installed }
+    val allInstalled = installedCount == allEntries.size
+    val anyActiveDownload = allEntries.any { id ->
+        val state = modelStates[id]
+        state is ModelInstallState.Downloading || state is ModelInstallState.Verifying
+    }
+
+    val totalSuiteBytes = allEntries.sumOf { id ->
+        when (val state = modelStates[id]) {
+            is ModelInstallState.Installed -> state.fileSizeBytes
+            is ModelInstallState.Downloading -> state.totalBytes.takeIf { it > 0L } ?: id.expectedBytes
+            else -> id.expectedBytes
+        }
+    }
+    val completedSuiteBytes = allEntries.sumOf { id ->
+        when (val state = modelStates[id]) {
+            is ModelInstallState.Installed -> state.fileSizeBytes
+            is ModelInstallState.Downloading -> state.downloadedBytes
+            ModelInstallState.Verifying -> id.expectedBytes
+            else -> 0L
+        }
+    }
+    val remainingBytes = allEntries.sumOf { id ->
+        if (modelStates[id] is ModelInstallState.Installed) 0L else id.expectedBytes
+    }
+
     OutlinedCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -600,28 +803,102 @@ private fun OnDeviceModelSlotsCard() {
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
                 text = stringResource(MR.strings.pref_translation_models_card_title),
                 style = MaterialTheme.typography.titleMedium,
             )
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = stringResource(MR.strings.pref_translation_model_m2_title),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.titleSmall,
                 )
+                val suiteStatusText = when {
+                    allInstalled -> stringResource(
+                        MR.strings.pref_translation_model_m2_ready,
+                        formatBytes(context, completedSuiteBytes),
+                    )
+                    anyActiveDownload -> stringResource(
+                        MR.strings.pref_translation_model_m2_downloading_summary,
+                        formatBytes(context, completedSuiteBytes),
+                        formatBytes(context, totalSuiteBytes),
+                    )
+                    else -> stringResource(
+                        MR.strings.pref_translation_model_m2_partial,
+                        installedCount,
+                        allEntries.size,
+                        formatBytes(context, TranslationModelId.TOTAL_M2_SUITE_BYTES),
+                    )
+                }
                 Text(
-                    text = stringResource(MR.strings.pref_translation_model_m2_status),
+                    text = suiteStatusText,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (allInstalled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+
+                if (anyActiveDownload) {
+                    val aggregateProgress = if (totalSuiteBytes > 0L) {
+                        (completedSuiteBytes.toFloat() / totalSuiteBytes.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    LinearProgressIndicator(
+                        progress = { aggregateProgress },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = { modelManager.cancelAllDownloads() },
+                    ) {
+                        Text(stringResource(MR.strings.pref_translation_model_cancel_all))
+                    }
+                } else if (!allInstalled) {
+                    FilledTonalButton(
+                        onClick = {
+                            val _ = modelManager.downloadAllModels()
+                        },
+                    ) {
+                        Text(
+                            stringResource(
+                                MR.strings.pref_translation_model_download_all,
+                                formatBytes(context, remainingBytes),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            allEntries.forEach { modelId ->
+                HorizontalDivider()
+                OnDeviceModelRow(
+                    modelId = modelId,
+                    state = modelStates[modelId] ?: ModelInstallState.NotInstalled,
+                    onDownload = {
+                        val _ = modelManager.downloadModel(modelId)
+                    },
+                    onCancel = { modelManager.cancelDownload(modelId) },
+                    onImport = {
+                        pendingImportModelId = modelId
+                        importModelLauncher.launchOrToast(context, arrayOf("*/*"))
+                    },
+                    onDelete = {
+                        scope.launch {
+                            modelManager.deleteModel(modelId)
+                        }
+                    },
                 )
             }
+
             HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = stringResource(MR.strings.pref_translation_model_m3_title),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.titleSmall,
                 )
                 Text(
                     text = stringResource(MR.strings.pref_translation_model_m3_status),
@@ -631,6 +908,159 @@ private fun OnDeviceModelSlotsCard() {
             }
         }
     }
+}
+
+@Composable
+private fun OnDeviceModelRow(
+    modelId: TranslationModelId,
+    state: ModelInstallState,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onImport: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val context = LocalContext.current
+    val modelDisplayName = when (modelId) {
+        TranslationModelId.DETECTOR -> stringResource(MR.strings.pref_translation_model_detector_name)
+        TranslationModelId.OCR_ENCODER -> stringResource(MR.strings.pref_translation_model_ocr_encoder_name)
+        TranslationModelId.OCR_DECODER -> stringResource(MR.strings.pref_translation_model_ocr_decoder_name)
+        TranslationModelId.OCR_VOCAB -> stringResource(MR.strings.pref_translation_model_ocr_vocab_name)
+    }
+
+    val statusText = when (state) {
+        ModelInstallState.NotInstalled -> stringResource(
+            MR.strings.pref_translation_model_state_not_installed,
+            modelId.localFileName,
+            formatBytes(context, modelId.expectedBytes),
+        )
+        is ModelInstallState.Downloading -> stringResource(
+            MR.strings.pref_translation_model_state_downloading,
+            modelId.localFileName,
+            formatBytes(context, state.downloadedBytes),
+            formatBytes(context, state.totalBytes.takeIf { it > 0L } ?: modelId.expectedBytes),
+        )
+        ModelInstallState.Verifying -> stringResource(
+            MR.strings.pref_translation_model_state_verifying,
+            modelId.localFileName,
+        )
+        is ModelInstallState.Installed -> if (state.importedManually) {
+            stringResource(
+                MR.strings.pref_translation_model_state_imported,
+                modelId.localFileName,
+                formatBytes(context, state.fileSizeBytes),
+            )
+        } else {
+            stringResource(
+                MR.strings.pref_translation_model_state_installed,
+                modelId.localFileName,
+                formatBytes(context, state.fileSizeBytes),
+            )
+        }
+        is ModelInstallState.Error -> formatModelInstallError(modelId.localFileName, state)
+    }
+
+    val statusColor = when (state) {
+        is ModelInstallState.Error -> MaterialTheme.colorScheme.error
+        is ModelInstallState.Installed -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = modelDisplayName,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+            text = statusText,
+            style = MaterialTheme.typography.bodySmall,
+            color = statusColor,
+        )
+
+        when (state) {
+            is ModelInstallState.Downloading -> {
+                val p = state.progress
+                if (p != null) {
+                    LinearProgressIndicator(
+                        progress = { p },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            ModelInstallState.Verifying -> {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            else -> Unit
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when (state) {
+                ModelInstallState.NotInstalled -> {
+                    TextButton(onClick = onDownload) {
+                        Text(stringResource(MR.strings.pref_translation_model_action_download))
+                    }
+                    TextButton(onClick = onImport) {
+                        Text(stringResource(MR.strings.pref_translation_model_action_import))
+                    }
+                }
+                is ModelInstallState.Error -> {
+                    TextButton(onClick = onDownload) {
+                        Text(stringResource(MR.strings.pref_translation_model_action_retry))
+                    }
+                    TextButton(onClick = onImport) {
+                        Text(stringResource(MR.strings.pref_translation_model_action_import))
+                    }
+                }
+                is ModelInstallState.Downloading -> {
+                    TextButton(onClick = onCancel) {
+                        Text(stringResource(MR.strings.action_cancel))
+                    }
+                }
+                ModelInstallState.Verifying -> Unit
+                is ModelInstallState.Installed -> {
+                    TextButton(onClick = onImport) {
+                        Text(stringResource(MR.strings.pref_translation_model_action_import))
+                    }
+                    TextButton(onClick = onDelete) {
+                        Text(
+                            text = stringResource(MR.strings.pref_translation_model_action_delete),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun formatModelInstallError(
+    fileName: String,
+    error: ModelInstallState.Error,
+): String {
+    return when (error.kind) {
+        ModelErrorKind.NETWORK -> stringResource(MR.strings.pref_translation_model_error_network, fileName)
+        ModelErrorKind.HTTP -> if (error.httpCode != null) {
+            stringResource(MR.strings.pref_translation_model_error_http_code, fileName, error.httpCode)
+        } else {
+            stringResource(MR.strings.pref_translation_model_error_http_url, fileName)
+        }
+        ModelErrorKind.HASH_MISMATCH -> stringResource(MR.strings.pref_translation_model_error_hash, fileName)
+        ModelErrorKind.INVALID_FILE -> stringResource(MR.strings.pref_translation_model_error_invalid_file, fileName)
+        ModelErrorKind.IO -> stringResource(MR.strings.pref_translation_model_error_io, fileName)
+    }
+}
+
+private fun formatBytes(context: Context, bytes: Long): String {
+    return Formatter.formatFileSize(context, bytes.coerceAtLeast(0L))
 }
 
 @Composable

@@ -105,6 +105,11 @@ class TranslationPreferences(
         "",
     )
 
+    val modelMirrorBaseUrl: Preference<String> = preferenceStore.getString(
+        "translation_model_mirror_base_url",
+        DEFAULT_MODEL_MIRROR_URL,
+    )
+
     private val statsPagesTranslated: Preference<Long> = preferenceStore.getLong(
         "translation_stats_pages",
         0L,
@@ -372,5 +377,7 @@ class TranslationPreferences(
         const val DEFAULT_FONT_SCALE = 1.0f
         const val MIN_FONT_SCALE = 0.7f
         const val MAX_FONT_SCALE = 1.5f
+        const val DEFAULT_MODEL_MIRROR_URL = "https://hf-mirror.com"
+        const val OFFICIAL_HF_BASE_URL = "https://huggingface.co"
     }
 }

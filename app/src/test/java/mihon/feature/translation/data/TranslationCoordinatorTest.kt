@@ -143,7 +143,7 @@ class TranslationCoordinatorTest {
         advanceUntilIdle()
 
         pages[0].translationStateFlow.value shouldBe TranslationStatus.NoText
-        coVerify(exactly = 0) { val _ = ocr.recognize(any(), any()) }
+        coVerify(exactly = 0) { val _ = ocr.recognize(any(), any(), any()) }
         coVerify(exactly = 0) { val _ = translator.translatePage(any(), any()) }
         coVerify(exactly = 0) { val _ = typesetter.render(any(), any(), any(), any()) }
     }
@@ -169,8 +169,16 @@ class TranslationCoordinatorTest {
                 TextBlock(1, 10f, 10f, 60f, 150f, isVertical = true, originalText = "行くぞ！"),
             )
 
+            val observedOcrProgress = mutableListOf<Float>()
             coEvery { detector.detect(any()) } returns detected
-            coEvery { ocr.recognize(any(), any()) } returns recognized
+            coEvery { ocr.recognize(any(), any(), any()) } answers {
+                val cb = thirdArg<((Float) -> Unit)?>()
+                cb?.invoke(0.5f)
+                observedOcrProgress.add(0.5f)
+                cb?.invoke(1.0f)
+                observedOcrProgress.add(1.0f)
+                recognized
+            }
             val capturedContexts = mutableListOf<TranslationContext>()
             coEvery { translator.translatePage(any(), capture(capturedContexts)) } answers {
                 TranslationBatchResult.Success(
@@ -212,8 +220,10 @@ class TranslationCoordinatorTest {
 
             // SFX block was filtered out before OCR under SPEECH_ONLY_KEEP_SFX
             coVerify(exactly = 2) {
-                val _ = ocr.recognize(any(), match { blocks -> blocks.none { it.isSfx } })
+                val _ = ocr.recognize(any(), match { blocks -> blocks.none { it.isSfx } }, any())
             }
+            observedOcrProgress shouldContain 0.5f
+            observedOcrProgress shouldContain 1.0f
 
             // Selecting page 2 receives sliding 1-2 page dialogue context from pages 0 and 1
             coordinator.onPageSelected(pages, currentIndex = 2, mangaId = 7L, mangaTitle = "Adventure")

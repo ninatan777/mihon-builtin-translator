@@ -1197,8 +1197,12 @@ private fun ReaderTranslationStatusPill(
         TranslationStatus.Queued -> tachiyomi.presentation.core.i18n.stringResource(
             MR.strings.translation_status_queued,
         )
-        TranslationStatus.Detecting -> tachiyomi.presentation.core.i18n.stringResource(
-            MR.strings.translation_status_detecting,
+        is TranslationStatus.Detecting -> tachiyomi.presentation.core.i18n.stringResource(
+            if (status.progress != null) {
+                MR.strings.translation_status_recognizing
+            } else {
+                MR.strings.translation_status_detecting
+            },
         )
         is TranslationStatus.Translating -> tachiyomi.presentation.core.i18n.stringResource(
             if (status.isLocalFallback) {

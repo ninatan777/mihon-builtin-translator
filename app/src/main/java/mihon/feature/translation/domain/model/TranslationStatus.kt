@@ -14,7 +14,9 @@ sealed interface TranslationStatus {
 
     data object Idle : TranslationStatus
     data object Queued : TranslationStatus
-    data object Detecting : TranslationStatus
+    data class Detecting(
+        override val progress: Float? = null,
+    ) : TranslationStatus
     data class Translating(
         val engineLabel: String,
         val isLocalFallback: Boolean = false,

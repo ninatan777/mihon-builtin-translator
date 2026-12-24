@@ -402,7 +402,7 @@ class TranslationCoordinator(
         }
 
         debugLogger?.debug(STAGE, pageNumber = page.number) { "Detecting text (hash=${imageHash.take(10)})" }
-        page.translationStateFlow.value = TranslationStatus.Detecting
+        page.translationStateFlow.value = TranslationStatus.Detecting()
         val originalBitmap = decodeBitmap(originalBytes) ?: run {
             page.translationStateFlow.value = TranslationStatus.Error("Failed to decode page bitmap")
             return@withContext
@@ -431,8 +431,13 @@ class TranslationCoordinator(
                 return@withContext
             }
 
-            val recognizedBlocks = ocrEngine.recognize(originalBitmap, detectedBlocks)
-                .filter { it.originalText.isNotBlank() }
+            val recognizedBlocks = ocrEngine.recognize(
+                bitmap = originalBitmap,
+                blocks = detectedBlocks,
+                onProgress = { progress ->
+                    page.translationStateFlow.value = TranslationStatus.Detecting(progress = progress)
+                },
+            ).filter { it.originalText.isNotBlank() }
             if (recognizedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) { "OCR returned 0 non-blank blocks -> NoText" }
                 cache.putMeta(

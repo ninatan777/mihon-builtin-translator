@@ -15,6 +15,7 @@ import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
+import mihon.feature.translation.data.model.TranslationModelManager
 import mihon.feature.translation.data.translator.FallbackTranslator
 import mihon.feature.translation.data.translator.LocalFallbackTranslatorStub
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
@@ -40,6 +41,33 @@ object TranslationBindings {
             preferences = preferences,
             parentScope = scope,
             isDebugBuild = isDebugBuild,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesTranslationModelManager(
+        context: Context,
+        networkHelper: NetworkHelper,
+        preferences: TranslationPreferences,
+        @AppCoroutineScope scope: CoroutineScope,
+        debugLogger: TranslationDebugLogger,
+    ): TranslationModelManager {
+        val downloadClient = networkHelper.client.newBuilder()
+            .apply { interceptors().removeAll { it is CloudflareInterceptor } }
+            .cache(null)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(30.seconds)
+            .readTimeout(60.seconds)
+            .callTimeout(0.seconds)
+            .build()
+        return TranslationModelManager(
+            context = context,
+            client = downloadClient,
+            preferences = preferences,
+            parentScope = scope,
+            debugLogger = debugLogger,
         )
     }
 

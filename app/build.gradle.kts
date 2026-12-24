@@ -294,6 +294,7 @@ dependencies {
     implementation(libs.image.decoder)
 
     implementation(libs.webgpuviewer)
+    implementation(libs.onnxruntime.android)
 
     // UI libraries
     implementation(libs.material)
