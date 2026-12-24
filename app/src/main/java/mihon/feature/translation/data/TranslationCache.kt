@@ -276,6 +276,49 @@ class TranslationCache(
         }
     }
 
+    /**
+     * Collects up to [maxLines] unique non-SFX `src => dst` sample lines from cached [PageTranslationMeta]
+     * entries belonging to [mangaId] (most recently accessed pages first) for AI glossary extraction.
+     */
+    suspend fun gatherTranslatedSampleLines(
+        mangaId: Long,
+        maxLines: Int = DEFAULT_GLOSSARY_SAMPLE_LINES,
+    ): List<String> = withContext(dispatcher) {
+        if (mangaId <= 0L || maxLines <= 0) return@withContext emptyList()
+        val orderedMetaKeys = manifestMutex.withLock {
+            ensureManifestLoadedLocked()
+            pruneMissingDiskFilesLocked()
+            manifestEntries.entries
+                .asSequence()
+                .filter { (_, entry) -> entry.layer == CacheLayer.META && entry.mangaId == mangaId }
+                .sortedByDescending { (_, entry) -> entry.lastAccessMs }
+                .map { it.key }
+                .toList()
+        }
+        if (orderedMetaKeys.isEmpty()) return@withContext emptyList()
+
+        val collected = LinkedHashSet<String>(maxLines)
+        for (key in orderedMetaKeys) {
+            if (collected.size >= maxLines) break
+            val stream = metaCache.open(key) ?: continue
+            val meta = try {
+                val raw = stream.bufferedReader().use { it.readText() }
+                json.decodeFromString<PageTranslationMeta>(raw)
+            } catch (_: Exception) {
+                continue
+            }
+            for (block in meta.blocks) {
+                if (block.isSfx) continue
+                val src = block.originalText.trim()
+                val dst = block.translatedText.trim()
+                if (src.isEmpty() || dst.isEmpty()) continue
+                collected.add("$src => $dst")
+                if (collected.size >= maxLines) break
+            }
+        }
+        collected.toList()
+    }
+
     @IgnorableReturnValue
     suspend fun evictManga(mangaId: Long): Int = withContext(dispatcher) {
         if (mangaId <= 0L) return@withContext 0
@@ -545,6 +588,7 @@ class TranslationCache(
     companion object {
         const val CACHE_DIR_NAME = "translation_cache"
         const val MANIFEST_FILE_NAME = "cache_manifest.json"
+        const val DEFAULT_GLOSSARY_SAMPLE_LINES = 30
         private const val STAGE = "CACHE"
         private const val TEMP_INFIX = "tmp-"
         private const val UNKNOWN_MANGA_ID = -1L

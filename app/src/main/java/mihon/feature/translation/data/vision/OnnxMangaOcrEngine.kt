@@ -377,6 +377,7 @@ class OnnxMangaOcrEngine(
                 isFreeText = block.isSfx,
                 boxWidth = block.width,
                 boxHeight = block.height,
+                detScore = block.confidence,
             )
             return SingleBlockOcrOutcome(
                 rawText = decoded,

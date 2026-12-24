@@ -1080,4 +1080,25 @@
     <string name="pref_translation_debug_clear">清空</string>
     <string name="pref_translation_debug_cleared">已清空内存调试日志</string>
     <string name="translation_debug_overlay_title">翻译调试日志</string>
+    <string name="pref_translation_manga_glossary_ai_extract">AI 一键提炼术语</string>
+    <string name="pref_translation_manga_glossary_ai_extracting">正在提炼术语…</string>
+    <string name="pref_translation_manga_glossary_ai_extract_added">已提炼并填入 %1$d 条新术语，请确认后保存</string>
+    <string name="pref_translation_manga_glossary_ai_extract_none">暂未发现新的专有名词术语</string>
+    <string name="pref_translation_manga_glossary_ai_extract_failed">提炼失败：%1$s</string>
+    <string name="pref_translation_comic_font">漫画嵌字字体</string>
+    <string name="pref_translation_comic_font_default_summary">系统默认粗黑体</string>
+    <string name="pref_translation_comic_font_custom_summary">自定义字体：%1$s</string>
+    <string name="pref_translation_comic_font_imported_toast">已导入漫画嵌字字体：%1$s</string>
+    <string name="pref_translation_comic_font_invalid_toast">无效的字体文件（请选择 .ttf、.otf 或 .ttc 文件）</string>
+    <string name="pref_translation_comic_font_reset">恢复系统默认嵌字字体</string>
+    <string name="pref_translation_comic_font_reset_toast">已恢复系统默认嵌字字体</string>
+    <string name="action_pretranslate_chapters">后台预汉化</string>
+    <string name="translation_pretranslate_enqueued_toast">已加入后台预汉化队列（%1$d 话，已自动加入缓存白名单）</string>
+    <string name="translation_pretranslate_models_missing_toast">请先在“设置 → 漫画翻译”中下载本地检测与日漫 OCR 模型</string>
+    <string name="pref_translation_pretranslate_active_title">后台整章预汉化进行中</string>
+    <string name="translation_pretranslate_notification_title">正在后台预汉化章节</string>
+    <string name="translation_pretranslate_notification_title_manga">后台预汉化：%1$s</string>
+    <string name="translation_pretranslate_preparing">正在加载章节页面…</string>
+    <string name="translation_pretranslate_notification_progress">%1$s • 第 %2$d/%3$d 页（第 %4$d/%5$d 话）</string>
+    <string name="pref_translation_pretranslate_stats_summary">已汉化 %1$d 页 • 命中缓存 %2$d 页 • 跳过异常 %3$d 页</string>
 </resources>

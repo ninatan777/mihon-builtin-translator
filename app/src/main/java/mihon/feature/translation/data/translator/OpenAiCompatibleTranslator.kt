@@ -205,6 +205,235 @@ class OpenAiCompatibleTranslator(
         }
     }
 
+    /**
+     * Extracts up to [MAX_EXTRACTED_GLOSSARY_TERMS] character names, honorifics, and recurring terms
+     * (`Japanese src -> Simplified Chinese dst`) for a manga from its title, synopsis, and cached dialogue lines.
+     */
+    suspend fun extractMangaGlossary(
+        mangaTitle: String?,
+        mangaDescription: String?,
+        sampleLines: List<String>,
+        existingGlossary: Map<String, String> = emptyMap(),
+    ): Result<Map<String, String>> {
+        val cleanTitle = mangaTitle?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDescription = mangaDescription
+            ?.trim()
+            ?.take(MAX_DESCRIPTION_CHARS)
+            ?.takeIf { it.isNotEmpty() }
+        val cleanSamples = sampleLines
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(MAX_GLOSSARY_SAMPLE_LINES)
+        if (cleanTitle == null && cleanDescription == null && cleanSamples.isEmpty()) {
+            return Result.success(emptyMap())
+        }
+
+        val apiKey = preferences.cloudApiKey.get().trim()
+        if (apiKey.isEmpty()) {
+            return Result.failure(
+                TranslationFailure.AuthError(
+                    message = "Cloud API key is not configured",
+                    isMissingApiKey = true,
+                ),
+            )
+        }
+
+        val endpointUrl = buildCompletionsEndpoint(preferences.cloudBaseUrl.get())
+            ?: return Result.failure(
+                TranslationFailure.Unknown(
+                    message = "Invalid cloud API Base URL",
+                    isInvalidBaseUrl = true,
+                ),
+            )
+
+        val model = preferences.cloudModel.get().trim().ifEmpty {
+            TranslationPreferences.DEFAULT_CLOUD_MODEL
+        }
+        val userPayload = json.encodeToString(
+            GlossaryExtractionPayload(
+                mangaTitle = cleanTitle,
+                mangaDescription = cleanDescription,
+                sampleLines = cleanSamples.takeIf { it.isNotEmpty() },
+                existingGlossary = existingGlossary.takeIf { it.isNotEmpty() },
+            ),
+        )
+        val requestPayload = ChatCompletionRequest(
+            model = model,
+            temperature = 0.1,
+            messages = listOf(
+                ChatMessage(
+                    role = "system",
+                    content = buildGlossaryExtractionSystemPrompt(),
+                ),
+                ChatMessage(
+                    role = "user",
+                    content = userPayload,
+                ),
+            ),
+        )
+
+        debugLogger?.info(STAGE) {
+            "POST $endpointUrl glossary-extract model=$model samples=${cleanSamples.size} " +
+                "existing=${existingGlossary.size}"
+        }
+        val requestStart = TimeSource.Monotonic.markNow()
+        val request = POST(
+            url = endpointUrl,
+            headers = Headers.Builder()
+                .add("Authorization", "Bearer $apiKey")
+                .add("Accept", "application/json")
+                .build(),
+            body = json.encodeToString(requestPayload).toRequestBody(jsonMime),
+            cache = CacheControl.FORCE_NETWORK,
+        )
+
+        val (statusCode, responseBody) = try {
+            client.newCall(request).await().use { response ->
+                response.code to response.body.string()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            return Result.failure(
+                TranslationFailure.NetworkError(
+                    message = e.message?.takeIf { it.isNotBlank() } ?: "Network request failed",
+                    cause = e,
+                ),
+            )
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            return Result.failure(
+                TranslationFailure.Unknown(
+                    message = e.message?.takeIf { it.isNotBlank() } ?: "Glossary extraction failed",
+                    cause = e,
+                ),
+            )
+        }
+
+        val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+        if (statusCode !in 200..299) {
+            val classified = classifyHttpError(statusCode, responseBody)
+            debugLogger?.warn(STAGE) {
+                "Glossary extraction HTTP $statusCode in ${elapsedMs}ms -> ${classified.message}"
+            }
+            return Result.failure(classified)
+        }
+
+        return parseGlossaryExtractionResponse(responseBody).onSuccess { extracted ->
+            debugLogger?.info(STAGE) {
+                "Glossary extraction OK in ${elapsedMs}ms terms=${extracted.size}"
+            }
+        }.onFailure { err ->
+            debugLogger?.warn(STAGE) {
+                "Glossary extraction parse failure in ${elapsedMs}ms: ${err.message}"
+            }
+        }
+    }
+
+    private fun buildGlossaryExtractionSystemPrompt(): String {
+        return buildString {
+            append("You are a manga localization editor building a Japanese-to-Simplified-Chinese glossary. ")
+            append("From the provided manga title, synopsis, and sample translated lines, extract up to ")
+            append(MAX_EXTRACTED_GLOSSARY_TERMS)
+            append(" recurring proper nouns, character names, honorifics, place names, or signature terms. ")
+            append("Do not include ordinary everyday words or punctuation. ")
+            append("Keep translations consistent with existing_glossary if provided. ")
+            append("Respond ONLY with valid JSON in the exact format: ")
+            append("""{"glossary":[{"src":"...","dst":"..."}]}""")
+            append(" without markdown fences or commentary.")
+        }
+    }
+
+    private fun parseGlossaryExtractionResponse(responseBody: String): Result<Map<String, String>> {
+        if (responseBody.isBlank()) {
+            return Result.failure(TranslationFailure.ContentFiltered("Empty response from provider"))
+        }
+        val envelope = try {
+            json.decodeFromString<ChatCompletionResponse>(responseBody)
+        } catch (e: Exception) {
+            return Result.failure(TranslationFailure.ParseError("Malformed completion JSON", e))
+        }
+
+        val promptTokens = envelope.usage?.promptTokens?.coerceAtLeast(0L) ?: 0L
+        val completionTokens = envelope.usage?.completionTokens?.coerceAtLeast(0L) ?: 0L
+        if (promptTokens > 0L || completionTokens > 0L) {
+            preferences.recordApiTokens(promptTokens, completionTokens)
+        }
+
+        val firstChoice = envelope.choices.firstOrNull()
+            ?: return Result.failure(TranslationFailure.ContentFiltered("Provider returned no completion choices"))
+
+        val finishReason = firstChoice.finishReason?.lowercase().orEmpty()
+        if (finishReason in CONTENT_FILTER_FINISH_REASONS) {
+            return Result.failure(
+                TranslationFailure.ContentFiltered("Completion stopped by content filter ($finishReason)"),
+            )
+        }
+        val message = firstChoice.message
+        if (!message?.refusal.isNullOrBlank()) {
+            return Result.failure(TranslationFailure.ContentFiltered(message.refusal))
+        }
+        val rawContent = message?.content?.trim().orEmpty()
+        if (rawContent.isEmpty()) {
+            return Result.failure(TranslationFailure.ContentFiltered("Provider returned empty message content"))
+        }
+
+        val unwrapped = stripMarkdownCodeFences(rawContent)
+        val element = try {
+            json.parseToJsonElement(unwrapped)
+        } catch (e: Exception) {
+            if (isRefusalText(rawContent)) {
+                return Result.failure(TranslationFailure.ContentFiltered("Provider refused glossary extraction"))
+            }
+            return Result.failure(TranslationFailure.ParseError("Failed to parse glossary JSON", e))
+        }
+
+        val extracted = extractGlossaryEntries(element)
+        return Result.success(extracted)
+    }
+
+    private fun extractGlossaryEntries(element: JsonElement): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+
+        fun putCleanPair(rawSrc: String?, rawDst: String?) {
+            if (result.size >= MAX_EXTRACTED_GLOSSARY_TERMS) return
+            val src = rawSrc?.replace('\n', ' ')?.replace('=', ' ')?.trim().orEmpty()
+            val dst = rawDst?.replace('\n', ' ')?.trim().orEmpty()
+            if (src.isNotEmpty() && dst.isNotEmpty()) {
+                result[src] = dst
+            }
+        }
+
+        when (element) {
+            is JsonObject -> {
+                val nested = element["glossary"] ?: element["terms"] ?: element["items"]
+                if (nested != null) {
+                    return extractGlossaryEntries(nested)
+                }
+                for ((k, v) in element) {
+                    val dst = (v as? JsonPrimitive)?.contentOrNull
+                    putCleanPair(k, dst)
+                }
+            }
+            is JsonArray -> {
+                for (item in element) {
+                    if (result.size >= MAX_EXTRACTED_GLOSSARY_TERMS) break
+                    val obj = item as? JsonObject ?: continue
+                    val src = (obj["src"] ?: obj["source"] ?: obj["ja"] ?: obj["term"])
+                        ?.let { it as? JsonPrimitive }
+                        ?.contentOrNull
+                    val dst = (obj["dst"] ?: obj["target"] ?: obj["zh"] ?: obj["translation"])
+                        ?.let { it as? JsonPrimitive }
+                        ?.contentOrNull
+                    putCleanPair(src, dst)
+                }
+            }
+            is JsonPrimitive -> Unit
+        }
+        return result
+    }
+
     private fun buildSystemPrompt(context: TranslationContext): String {
         val styleInstruction = when (context.style) {
             TranslationStyle.NATURAL ->
@@ -409,6 +638,23 @@ class OpenAiCompatibleTranslator(
         val model: String,
     )
 
+    data class GlossaryMergeResult(
+        val mergedRaw: String,
+        val addedCount: Int,
+    )
+
+    @Serializable
+    private data class GlossaryExtractionPayload(
+        @SerialName("manga_title")
+        val mangaTitle: String? = null,
+        @SerialName("manga_description")
+        val mangaDescription: String? = null,
+        @SerialName("sample_lines")
+        val sampleLines: List<String>? = null,
+        @SerialName("existing_glossary")
+        val existingGlossary: Map<String, String>? = null,
+    )
+
     @Serializable
     private data class ChatCompletionRequest(
         val model: String,
@@ -476,6 +722,49 @@ class OpenAiCompatibleTranslator(
     companion object {
         private const val STAGE = "CLOUD"
         private const val SAMPLE_JAPANESE_GREETING = "こんにちは、世界！"
+        const val MAX_EXTRACTED_GLOSSARY_TERMS = 20
+        private const val MAX_DESCRIPTION_CHARS = 1_200
+        private const val MAX_GLOSSARY_SAMPLE_LINES = 30
+
+        fun mergeExtractedGlossaryIntoRaw(
+            existingRaw: String,
+            extracted: Map<String, String>,
+        ): GlossaryMergeResult {
+            if (extracted.isEmpty()) {
+                return GlossaryMergeResult(mergedRaw = existingRaw, addedCount = 0)
+            }
+            val existingKeys = HashSet<String>()
+            val keptLines = ArrayList<String>()
+            for (line in existingRaw.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty()) {
+                    keptLines.add(trimmed)
+                    if (!trimmed.startsWith("#")) {
+                        val eqIdx = trimmed.indexOf('=')
+                        if (eqIdx > 0) {
+                            existingKeys.add(trimmed.substring(0, eqIdx).trim())
+                        }
+                    }
+                }
+            }
+
+            var added = 0
+            for ((src, dst) in extracted) {
+                val cleanSrc = src.trim()
+                val cleanDst = dst.trim()
+                if (cleanSrc.isEmpty() || cleanDst.isEmpty()) continue
+                if (cleanSrc !in existingKeys) {
+                    keptLines.add("$cleanSrc=$cleanDst")
+                    existingKeys.add(cleanSrc)
+                    added++
+                }
+            }
+
+            return GlossaryMergeResult(
+                mergedRaw = keptLines.joinToString("\n"),
+                addedCount = added,
+            )
+        }
 
         private val CONTENT_FILTER_FINISH_REASONS = setOf(
             "content_filter",

@@ -236,4 +236,63 @@ class OpenAiCompatibleTranslatorTest {
         (res.latencyMs >= 1L) shouldBe true
         listOf(res.model) shouldContain "deepseek-chat"
     }
+
+    @Test
+    fun `extractMangaGlossary parses proper-noun JSON records token stats and merges without duplicates`() = runTest {
+        val prefs = createPreferences()
+        var capturedPayload = ""
+        val translator = translatorWithInterceptor(prefs) { request ->
+            val buf = Buffer()
+            request.body?.writeTo(buf)
+            capturedPayload = buf.readUtf8()
+            val body = """
+                {
+                  "model": "deepseek-chat",
+                  "choices": [
+                    {
+                      "finish_reason": "stop",
+                      "message": {
+                        "role": "assistant",
+                        "content": "```json\n{\"glossary\":[{\"src\":\"天草先輩\",\"dst\":\"天草学长\"},{\"src\":\"桜ヶ丘高校\",\"dst\":\"樱丘高中\"}]}\n```"
+                      }
+                    }
+                  ],
+                  "usage": {
+                    "prompt_tokens": 210,
+                    "completion_tokens": 45
+                  }
+                }
+            """.trimIndent()
+            jsonResponse(request, 200, body)
+        }
+
+        val extractedResult = translator.extractMangaGlossary(
+            mangaTitle = "放課後の天草先輩",
+            mangaDescription = "桜ヶ丘高校の部室で繰り広げられる青春コメディ。",
+            sampleLines = listOf("天草先輩、今日も遅いですね => 天草学长，今天也很晚呢"),
+            existingGlossary = mapOf("先生" to "老师"),
+        )
+
+        extractedResult.isSuccess shouldBe true
+        val extracted = extractedResult.getOrThrow()
+        extracted shouldBe mapOf(
+            "天草先輩" to "天草学长",
+            "桜ヶ丘高校" to "樱丘高中",
+        )
+        capturedPayload shouldContain "放課後の天草先輩"
+        capturedPayload shouldContain "sample_lines"
+
+        // Token stats recorded without inflating pagesTranslated
+        val stats = prefs.getStats()
+        stats.pagesTranslated shouldBe 0L
+        stats.promptTokens shouldBe 210L
+        stats.completionTokens shouldBe 45L
+
+        val merged = OpenAiCompatibleTranslator.mergeExtractedGlossaryIntoRaw(
+            existingRaw = "# Existing terms\n天草先輩=天草前辈",
+            extracted = extracted,
+        )
+        merged.addedCount shouldBe 1
+        merged.mergedRaw shouldBe "# Existing terms\n天草先輩=天草前辈\n桜ヶ丘高校=樱丘高中"
+    }
 }

@@ -538,4 +538,86 @@ class TranslationCoordinatorTest {
         pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
         sentToLlm.last().map { it.originalText } shouldBe listOf("んっ", "はぁ…はぁ…")
     }
+
+    @Test
+    fun `skips pure punctuation blocks even when preserveShortVocals is off and shares translatePageDirect cache`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+            val fakeBitmap = mockk<Bitmap>(relaxed = true) {
+                every { width } returns 800
+                every { height } returns 1200
+            }
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+
+            val rawBlocks = listOf(
+                TextBlock(1, 20f, 20f, 60f, 100f, isVertical = true, originalText = "……"),
+                TextBlock(2, 80f, 20f, 120f, 100f, isVertical = true, originalText = "！？"),
+                TextBlock(3, 150f, 20f, 220f, 180f, isVertical = true, originalText = "行くぞ！"),
+            )
+            val sentToLlm = mutableListOf<List<TextBlock>>()
+
+            coEvery { detector.detect(any()) } returns rawBlocks
+            coEvery { ocr.recognize(any(), any(), any()) } returns rawBlocks
+            coEvery { translator.translatePage(any(), any()) } answers {
+                val blocks = firstArg<List<TextBlock>>()
+                sentToLlm.add(blocks)
+                TranslationBatchResult.Success(
+                    translations = blocks.associate { it.id to "走吧！" },
+                    engineUsed = "deepseek-chat",
+                )
+            }
+            coEvery { typesetter.render(any(), any(), any(), any()) } returns fakeBitmap
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(0)
+                preserveShortVocals.set(false)
+            }
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = makeCache(),
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = { fakeBitmap },
+                encodeBitmap = { "rendered-direct".encodeToByteArray() },
+            )
+
+            val pages = makeChapterPages(chapterId = 88L, count = 1)
+
+            // 1) Background pre-translate runs full pipeline, filtering out "……" and "！？" before LLM
+            val firstOutcome = coordinator.translatePageDirect(
+                page = pages[0],
+                mangaId = 55L,
+                mangaTitle = "DirectManga",
+            )
+            val translatedOutcome =
+                firstOutcome.shouldBeInstanceOf<TranslationCoordinator.DirectPageTranslationOutcome.Translated>()
+            translatedOutcome.fromCache shouldBe false
+            translatedOutcome.dialogueLines shouldContain "行くぞ！ => 走吧！"
+            sentToLlm.single().map { it.originalText } shouldBe listOf("行くぞ！")
+
+            // 2) Second direct call hits rendered cache immediately with 0 extra LLM calls
+            val secondOutcome = coordinator.translatePageDirect(
+                page = pages[0],
+                mangaId = 55L,
+                mangaTitle = "DirectManga",
+            ).shouldBeInstanceOf<TranslationCoordinator.DirectPageTranslationOutcome.Translated>()
+            secondOutcome.fromCache shouldBe true
+            sentToLlm.size shouldBe 1
+
+            // 3) Opening the pre-translated page in the live reader hits the shared cache immediately
+            coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 55L, mangaTitle = "DirectManga")
+            advanceUntilIdle()
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            sentToLlm.size shouldBe 1
+        }
 }

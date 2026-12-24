@@ -5,17 +5,21 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.BindingContainer
 import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
+import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.json.Json
 import mihon.core.metro.AppCoroutineScope
 import mihon.core.metro.IsDebugBuild
+import mihon.data.cache.ChapterCache
 import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.model.TranslationModelManager
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateManager
 import mihon.feature.translation.data.translator.FallbackTranslator
 import mihon.feature.translation.data.translator.LocalLlamaTranslator
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
@@ -24,6 +28,9 @@ import mihon.feature.translation.domain.engine.OcrEngine
 import mihon.feature.translation.domain.engine.TextDetector
 import mihon.feature.translation.domain.engine.TextTranslator
 import okhttp3.Protocol
+import tachiyomi.domain.chapter.interactor.GetChapter
+import tachiyomi.domain.manga.interactor.GetManga
+import tachiyomi.domain.source.service.SourceManager
 import kotlin.time.Duration.Companion.seconds
 
 @BindingContainer
@@ -169,6 +176,36 @@ object TranslationBindings {
             cache = cache,
             preferences = preferences,
             parentScope = appScope,
+            debugLogger = debugLogger,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
+    fun providesChapterPretranslateManager(
+        context: Context,
+        @AppCoroutineScope appScope: CoroutineScope,
+        preferences: TranslationPreferences,
+        coordinator: TranslationCoordinator,
+        getManga: GetManga,
+        getChapter: GetChapter,
+        sourceManager: SourceManager,
+        downloadManager: DownloadManager,
+        downloadProvider: DownloadProvider,
+        chapterCache: ChapterCache,
+        debugLogger: TranslationDebugLogger,
+    ): ChapterPretranslateManager {
+        return ChapterPretranslateManager(
+            context = context,
+            appScope = appScope,
+            preferences = preferences,
+            coordinator = coordinator,
+            getManga = getManga,
+            getChapter = getChapter,
+            sourceManager = sourceManager,
+            downloadManager = downloadManager,
+            downloadProvider = downloadProvider,
+            chapterCache = chapterCache,
             debugLogger = debugLogger,
         )
     }

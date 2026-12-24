@@ -76,10 +76,13 @@ import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.debug.TranslationLogLevel
+import mihon.feature.translation.data.font.TranslationFontManager
 import mihon.feature.translation.data.model.ModelErrorKind
 import mihon.feature.translation.data.model.ModelInstallState
 import mihon.feature.translation.data.model.TranslationModelId
 import mihon.feature.translation.data.model.TranslationModelManager
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateManager
+import mihon.feature.translation.data.pretranslate.PretranslateProgress
 import mihon.feature.translation.data.translator.LocalLlamaTranslator
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.domain.model.ContentFilterFallbackStrategy
@@ -117,13 +120,28 @@ data object SettingsTranslationScreen : SearchableSettings {
         val translationPreferences = remember { graph.translationPreferences }
         val translationCache = remember { graph.translationCache }
         val modelManager = remember { graph.translationModelManager }
+        val fontManager = remember { graph.translationFontManager }
+        val pretranslateManager = remember { graph.chapterPretranslateManager }
         val cloudTranslator = remember { graph.openAiCompatibleTranslator }
         val localTranslator = remember { graph.localLlamaTranslator }
         val debugLogger = remember { graph.translationDebugLogger }
         val getLibraryManga = remember { graph.getLibraryManga }
         val getManga = remember { graph.getManga }
+        val pretranslateProgress by pretranslateManager.progress.collectAsState()
 
         return buildList {
+            pretranslateProgress?.let { activePretranslate ->
+                add(
+                    Preference.PreferenceItem.CustomPreference(
+                        title = stringResource(MR.strings.pref_translation_pretranslate_active_title),
+                    ) {
+                        ActivePretranslateCard(
+                            progress = activePretranslate,
+                            onCancel = pretranslateManager::cancel,
+                        )
+                    },
+                )
+            }
             add(
                 Preference.PreferenceItem.SwitchPreference(
                     preference = translationPreferences.enabledByDefault,
@@ -210,6 +228,7 @@ data object SettingsTranslationScreen : SearchableSettings {
                 ),
             )
             add(getFontScalePreference(translationPreferences))
+            addAll(getComicFontPreferences(translationPreferences, fontManager))
             add(getCloudApiGroup(translationPreferences, cloudTranslator))
             add(
                 getStorageAndModelsGroup(
@@ -260,6 +279,65 @@ data object SettingsTranslationScreen : SearchableSettings {
                 ),
             )
         }
+    }
+
+    @Composable
+    private fun getComicFontPreferences(
+        translationPreferences: TranslationPreferences,
+        fontManager: TranslationFontManager,
+    ): List<Preference.PreferenceItem<*, *>> {
+        val context = LocalContext.current
+        val scope = rememberCoroutineScope()
+        val storedFontName by translationPreferences.customFontFileName.collectAsState()
+        val customDisplayName = remember(storedFontName) {
+            fontManager.displayNameFor(storedFontName)
+        }
+
+        val pickFontLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri != null) {
+                scope.launch {
+                    fontManager.importFontFromUri(uri.toString()).fold(
+                        onSuccess = { importedName ->
+                            context.toast(
+                                context.stringResource(
+                                    MR.strings.pref_translation_comic_font_imported_toast,
+                                    importedName,
+                                ),
+                            )
+                        },
+                        onFailure = {
+                            context.toast(MR.strings.pref_translation_comic_font_invalid_toast)
+                        },
+                    )
+                }
+            }
+        }
+
+        val subtitle = if (customDisplayName != null) {
+            stringResource(MR.strings.pref_translation_comic_font_custom_summary, customDisplayName)
+        } else {
+            stringResource(MR.strings.pref_translation_comic_font_default_summary)
+        }
+
+        return listOf(
+            Preference.PreferenceItem.TextPreference(
+                title = stringResource(MR.strings.pref_translation_comic_font),
+                subtitle = subtitle,
+                onClick = {
+                    pickFontLauncher.launchOrToast(context, arrayOf("*/*"))
+                },
+            ),
+            Preference.PreferenceItem.TextPreference(
+                title = stringResource(MR.strings.pref_translation_comic_font_reset),
+                visible = customDisplayName != null,
+                onClick = {
+                    fontManager.resetToDefault()
+                    context.toast(MR.strings.pref_translation_comic_font_reset_toast)
+                },
+            ),
+        )
     }
 
     @Composable
@@ -1548,6 +1626,81 @@ private fun CacheWhitelistDialog(
             }
         },
     )
+}
+
+@Composable
+private fun ActivePretranslateCard(
+    progress: PretranslateProgress,
+    onCancel: () -> Unit,
+) {
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = PrefsHorizontalPadding, vertical = 6.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_pretranslate_active_title),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                TextButton(onClick = onCancel) {
+                    Text(stringResource(MR.strings.action_cancel))
+                }
+            }
+            if (progress.mangaTitle.isNotBlank()) {
+                Text(
+                    text = progress.mangaTitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            val statusLine = if (progress.currentChapterName.isNotBlank()) {
+                stringResource(
+                    MR.strings.translation_pretranslate_notification_progress,
+                    progress.currentChapterName,
+                    progress.currentPage,
+                    progress.totalPagesInChapter,
+                    progress.completedChapters + 1,
+                    progress.totalChapters,
+                )
+            } else {
+                stringResource(MR.strings.translation_pretranslate_preparing)
+            }
+            Text(
+                text = statusLine,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val fraction = progress.chapterPageFraction
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Text(
+                text = stringResource(
+                    MR.strings.pref_translation_pretranslate_stats_summary,
+                    progress.translatedPages,
+                    progress.skippedCachedPages,
+                    progress.failedPages,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 @Composable

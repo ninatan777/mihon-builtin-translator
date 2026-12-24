@@ -78,6 +78,8 @@ import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.domain.chapter.interactor.FilterChaptersForDownload
 import mihon.domain.source.interactor.UpdateMangaFromRemote
+import mihon.feature.translation.data.model.TranslationModelManager
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateManager
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
@@ -144,6 +146,8 @@ class MangaViewModel(
     private val sourceManager: SourceManager,
     private val refreshTracks: RefreshTracks,
     private val coverCache: CoverCache,
+    private val chapterPretranslateManager: ChapterPretranslateManager,
+    private val translationModelManager: TranslationModelManager,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -769,6 +773,31 @@ class MangaViewModel(
         val prevChapters = if (manga.sortDescending()) chapters.asReversed() else chapters
         val pointerPos = prevChapters.indexOf(pointer)
         if (pointerPos != -1) markChaptersRead(prevChapters.take(pointerPos), true)
+    }
+
+    fun pretranslateChapters(chapters: List<Chapter>) {
+        toggleAllSelection(false)
+        if (chapters.isEmpty()) return
+        if (!translationModelManager.isDetectorReady || !translationModelManager.isOcrEngineReady) {
+            context.toast(MR.strings.translation_pretranslate_models_missing_toast)
+            return
+        }
+        val orderedIds = chapters
+            .sortedWith(
+                compareBy<Chapter> { if (it.chapterNumber >= 0.0) 0 else 1 }
+                    .thenBy { it.chapterNumber }
+                    .thenByDescending { it.sourceOrder },
+            )
+            .map { it.id }
+        val addedCount = chapterPretranslateManager.enqueue(mangaId = mangaId, chapterIds = orderedIds)
+        if (addedCount > 0) {
+            context.toast(
+                context.stringResource(
+                    MR.strings.translation_pretranslate_enqueued_toast,
+                    addedCount,
+                ),
+            )
+        }
     }
 
     /**

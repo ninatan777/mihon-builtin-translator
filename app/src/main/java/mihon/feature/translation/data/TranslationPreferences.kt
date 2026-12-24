@@ -103,6 +103,11 @@ class TranslationPreferences(
         DEFAULT_FONT_SCALE,
     )
 
+    val customFontFileName: Preference<String> = preferenceStore.getString(
+        "translation_custom_font_file_name",
+        "",
+    )
+
     val debugLogEnabled: Preference<Boolean> = preferenceStore.getBoolean(
         "translation_debug_log_enabled",
         BuildConfig.DEBUG,
@@ -371,10 +376,18 @@ class TranslationPreferences(
     fun renderFingerprint(
         scale: Float = fontScale.get(),
         currentSfxMode: SfxTranslationMode = sfxMode.get(),
+        fontFileName: String = customFontFileName.get(),
     ): String {
         val clamped = scale.coerceIn(MIN_FONT_SCALE, MAX_FONT_SCALE)
         val percentage = (clamped * 100f).roundToInt()
-        return "${RENDER_CACHE_VERSION}_scale_${percentage}_sfx_${currentSfxMode.name}"
+        val base = "${RENDER_CACHE_VERSION}_scale_${percentage}_sfx_${currentSfxMode.name}"
+        val trimmedFont = fontFileName.trim()
+        return if (trimmedFont.isEmpty()) {
+            base
+        } else {
+            val fontTag = trimmedFont.encodeUtf8().sha256().hex().take(10)
+            "${base}_font_$fontTag"
+        }
     }
 
     fun getStats(): TranslationStats {
@@ -426,6 +439,19 @@ class TranslationPreferences(
     }
 
     @Synchronized
+    fun recordApiTokens(
+        promptTokens: Long,
+        completionTokens: Long,
+    ) {
+        if (promptTokens > 0L) {
+            statsPromptTokens.set(statsPromptTokens.get() + promptTokens)
+        }
+        if (completionTokens > 0L) {
+            statsCompletionTokens.set(statsCompletionTokens.get() + completionTokens)
+        }
+    }
+
+    @Synchronized
     fun resetStats() {
         statsPagesTranslated.set(0L)
         statsCloudHits.set(0L)
@@ -448,7 +474,7 @@ class TranslationPreferences(
         const val OFFICIAL_HF_BASE_URL = "https://huggingface.co"
         const val DEFAULT_CACHE_MAX_SIZE_MB = 500
         val CACHE_SIZE_PRESETS_MB: List<Int> = listOf(0, 100, 250, 500, 1024, 2048)
-        const val CONFIG_CACHE_VERSION = "v6"
+        const val CONFIG_CACHE_VERSION = "v7"
         const val RENDER_CACHE_VERSION = "v4"
     }
 }

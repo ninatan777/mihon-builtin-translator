@@ -193,4 +193,39 @@ class MangaOcrPostProcessorTest {
         }
         MangaOcrPostProcessor.hasSufficientInkContrast(whiteOnBlack) shouldBe true
     }
+
+    @Test
+    fun `field-calibrated det and ocr joint gate blocks leaked free-text hallucinations while keeping real lines`() {
+        // Free-text below raised 0.80 OCR threshold is rejected even with strong detection score
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "謎の背景模様",
+            avgTokenProb = 0.73f,
+            isFreeText = true,
+            detScore = 0.88f,
+        ) shouldBe true
+
+        // Weak detection (< 0.65) combined with sub-0.85 OCR on text_free is rejected by joint gate
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "カーテンのシワ",
+            avgTokenProb = 0.83f,
+            isFreeText = true,
+            detScore = 0.57f,
+        ) shouldBe true
+
+        // Real unbubbled dialogue with ocr >= 0.92 passes even when detector confidence is modest (0.55)
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "……隣かぁ",
+            avgTokenProb = 0.92f,
+            isFreeText = true,
+            detScore = 0.55f,
+        ) shouldBe false
+
+        // Strong detector confidence (>= 0.65) with ocr >= 0.80 also passes
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "ブラが…",
+            avgTokenProb = 0.82f,
+            isFreeText = true,
+            detScore = 0.78f,
+        ) shouldBe false
+    }
 }

@@ -13,6 +13,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -76,6 +78,21 @@ class TranslationCoordinator(
     private var workerJob: Job? = null
 
     private val chapterDialogueHistory = ConcurrentHashMap<PageKey, List<String>>()
+
+    sealed interface DirectPageTranslationOutcome {
+        data class Translated(
+            val engineUsed: String,
+            val isLocalFallback: Boolean,
+            val dialogueLines: List<String>,
+            val fromCache: Boolean,
+        ) : DirectPageTranslationOutcome
+
+        data class NoText(val fromCache: Boolean) : DirectPageTranslationOutcome
+
+        data class Unavailable(val reason: String) : DirectPageTranslationOutcome
+
+        data class Failed(val message: String) : DirectPageTranslationOutcome
+    }
 
     private data class PageKey(
         val mangaId: Long,
@@ -370,6 +387,185 @@ class TranslationCoordinator(
         debugLogger?.debug(STAGE) { "Cancelling all queued/active translation jobs (newToken=$bumpedToken)" }
         coordinatorScope.launch {
             purgeStaleQueueLocked(validToken = bumpedToken)
+        }
+    }
+
+    /**
+     * Runs the full detect -> OCR -> classify -> translate -> render -> cache pipeline directly on [page]
+     * without mutating the interactive reader session queue, sharing [TranslationCache] seamlessly with the reader.
+     */
+    suspend fun translatePageDirect(
+        page: ReaderPage,
+        mangaId: Long,
+        mangaTitle: String?,
+        priorContext: List<String> = emptyList(),
+    ): DirectPageTranslationOutcome = withContext(dispatcher) {
+        currentCoroutineContext().ensureActive()
+        val streamFn = page.stream
+            ?: return@withContext DirectPageTranslationOutcome.Failed("Page image stream unavailable")
+        val originalBytes = try {
+            streamFn().use { it.readBytes() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withContext DirectPageTranslationOutcome.Failed(
+                e.message ?: "Failed reading page image bytes",
+            )
+        }
+        if (originalBytes.isEmpty()) {
+            return@withContext DirectPageTranslationOutcome.Failed("Empty page image bytes")
+        }
+
+        val imageHash = originalBytes.toByteString().sha256().hex()
+        val fontScale = preferences.fontScale.get()
+        val sfxMode = preferences.sfxMode.get()
+        val configFingerprint = preferences.configFingerprint(
+            mangaTitle = mangaTitle,
+            mangaId = mangaId,
+            forceLocal = false,
+        )
+        val renderFingerprint = preferences.renderFingerprint(
+            scale = fontScale,
+            currentSfxMode = sfxMode,
+        )
+
+        val cachedRendered = cache.getRenderedFile(
+            imageHash = imageHash,
+            configFingerprint = configFingerprint,
+            renderFingerprint = renderFingerprint,
+            mangaId = mangaId,
+        )
+        if (cachedRendered != null && cachedRendered.exists()) {
+            val cachedMeta = cache.getMeta(imageHash, configFingerprint, mangaId = mangaId)
+            val lines = cachedMeta?.let { extractDialogueHistoryLines(it.blocks) }.orEmpty()
+            debugLogger?.info(STAGE, pageNumber = page.number) {
+                "Pretranslate rendered cache hit hash=${imageHash.take(10)}"
+            }
+            return@withContext DirectPageTranslationOutcome.Translated(
+                engineUsed = cachedMeta?.engineUsed ?: "Cached",
+                isLocalFallback = cachedMeta?.isLocalFallback ?: false,
+                dialogueLines = lines,
+                fromCache = true,
+            )
+        }
+
+        val cachedMeta = cache.getMeta(imageHash, configFingerprint, mangaId = mangaId)
+        if (cachedMeta != null) {
+            val lines = extractDialogueHistoryLines(cachedMeta.blocks)
+            val renderableBlocks = filterBlocksForSfxMode(cachedMeta.blocks, sfxMode)
+                .filter { it.translatedText.isNotBlank() }
+            if (renderableBlocks.isEmpty()) {
+                return@withContext DirectPageTranslationOutcome.NoText(fromCache = true)
+            }
+            val originalBitmap = decodeBitmap(originalBytes)
+                ?: return@withContext DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
+            renderAndCacheDirect(
+                originalBitmap = originalBitmap,
+                blocks = cachedMeta.blocks,
+                fontScale = fontScale,
+                sfxMode = sfxMode,
+                imageHash = imageHash,
+                configFingerprint = configFingerprint,
+                renderFingerprint = renderFingerprint,
+                mangaId = mangaId,
+            )
+            return@withContext DirectPageTranslationOutcome.Translated(
+                engineUsed = cachedMeta.engineUsed,
+                isLocalFallback = cachedMeta.isLocalFallback,
+                dialogueLines = lines,
+                fromCache = false,
+            )
+        }
+
+        if (!textDetector.isAvailable || !ocrEngine.isAvailable) {
+            return@withContext DirectPageTranslationOutcome.Unavailable(OCR_MODELS_PENDING_REASON)
+        }
+
+        val originalBitmap = decodeBitmap(originalBytes)
+            ?: return@withContext DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
+        var bitmapReleased = false
+        try {
+            currentCoroutineContext().ensureActive()
+            val detectedBlocks = textDetector.detect(originalBitmap)
+            if (detectedBlocks.isEmpty()) {
+                cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
+                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
+            }
+
+            currentCoroutineContext().ensureActive()
+            val rawRecognizedBlocks = ocrEngine.recognize(
+                bitmap = originalBitmap,
+                blocks = detectedBlocks,
+            ).filter { it.originalText.isNotBlank() }
+            if (rawRecognizedBlocks.isEmpty()) {
+                cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
+                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
+            }
+
+            val recognizedBlocks = filterTranslatableBlocksAfterOcr(
+                rawRecognizedBlocks = rawRecognizedBlocks,
+                pageWidth = originalBitmap.width,
+                pageHeight = originalBitmap.height,
+                sfxMode = sfxMode,
+                pageNumber = page.number,
+            )
+            if (recognizedBlocks.isEmpty()) {
+                cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
+                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
+            }
+
+            currentCoroutineContext().ensureActive()
+            val context = preferences.buildContext(
+                mangaTitle = mangaTitle,
+                mangaId = mangaId,
+                previousPagesContext = priorContext,
+            )
+            return@withContext when (val batchResult = textTranslator.translatePage(recognizedBlocks, context)) {
+                is TranslationBatchResult.Failure -> {
+                    when (val error = batchResult.error) {
+                        is TranslationFailure.LocalModelUnavailable ->
+                            DirectPageTranslationOutcome.Unavailable(error.message)
+                        else -> DirectPageTranslationOutcome.Failed(error.message)
+                    }
+                }
+                is TranslationBatchResult.Success -> {
+                    val translatedBlocks = batchResult.applyTo(recognizedBlocks)
+                    val meta = PageTranslationMeta(
+                        imageHash = imageHash,
+                        blocks = translatedBlocks,
+                        engineUsed = batchResult.engineUsed,
+                        translatedAtEpochMs = clock(),
+                        isLocalFallback = batchResult.isLocalFallback,
+                    )
+                    cache.putMeta(imageHash, configFingerprint, meta, mangaId = mangaId)
+                    preferences.recordTranslationUsage(
+                        isLocalFallback = batchResult.isLocalFallback,
+                        promptTokens = batchResult.promptTokens,
+                        completionTokens = batchResult.completionTokens,
+                    )
+                    bitmapReleased = true
+                    renderAndCacheDirect(
+                        originalBitmap = originalBitmap,
+                        blocks = translatedBlocks,
+                        fontScale = fontScale,
+                        sfxMode = sfxMode,
+                        imageHash = imageHash,
+                        configFingerprint = configFingerprint,
+                        renderFingerprint = renderFingerprint,
+                        mangaId = mangaId,
+                    )
+                    DirectPageTranslationOutcome.Translated(
+                        engineUsed = batchResult.engineUsed,
+                        isLocalFallback = batchResult.isLocalFallback,
+                        dialogueLines = extractDialogueHistoryLines(translatedBlocks),
+                        fromCache = false,
+                    )
+                }
+            }
+        } finally {
+            if (!bitmapReleased) {
+                originalBitmap.recycle()
+            }
         }
     }
 
@@ -700,52 +896,18 @@ class TranslationCoordinator(
                 return@withContext
             }
 
-            val classification = SfxTextClassifier.reclassifyBlocks(
-                blocks = rawRecognizedBlocks,
+            val recognizedBlocks = filterTranslatableBlocksAfterOcr(
+                rawRecognizedBlocks = rawRecognizedBlocks,
                 pageWidth = originalBitmap.width,
                 pageHeight = originalBitmap.height,
-            )
-            val preserveShortVocals = preferences.preserveShortVocals.get()
-            var preservedVocalsCount = 0
-            val vocalFilteredBlocks = if (preserveShortVocals) {
-                classification.blocks.filterNot { block ->
-                    val shouldPreserve = SfxTextClassifier.isShortVocalizationOrRepeatedSound(block.originalText)
-                    if (shouldPreserve) {
-                        preservedVocalsCount++
-                    }
-                    shouldPreserve
-                }
-            } else {
-                classification.blocks
-            }
-
-            debugLogger?.info(STAGE, pageNumber = page.number) {
-                "Classified ${classification.blocks.size} OCR blocks: " +
-                    "bubble=${classification.bubbleDialogueCount}, " +
-                    "freePromotedToDialogue=${classification.promotedFreeDialogueCount}, " +
-                    "trueSfx=${classification.retainedSfxCount}, " +
-                    "preservedVocals=$preservedVocalsCount (sfxMode=$sfxMode)"
-            }
-
-            val recognizedBlocks = filterBlocksForSfxMode(
-                blocks = vocalFilteredBlocks,
                 sfxMode = sfxMode,
+                pageNumber = page.number,
             )
             if (recognizedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) {
-                    "0 translatable blocks remain (preservedVocals=$preservedVocalsCount, sfxMode=$sfxMode) -> NoText"
+                    "0 translatable blocks remain after post-OCR filters (sfxMode=$sfxMode) -> NoText"
                 }
-                cache.putMeta(
-                    imageHash = imageHash,
-                    configFingerprint = configFingerprint,
-                    meta = PageTranslationMeta(
-                        imageHash = imageHash,
-                        blocks = emptyList(),
-                        engineUsed = "none",
-                        translatedAtEpochMs = clock(),
-                    ),
-                    mangaId = request.mangaId,
-                )
+                cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
                 page.translatedStream = null
                 page.translationStateFlow.value = TranslationStatus.NoText
                 return@withContext
@@ -877,6 +1039,112 @@ class TranslationCoordinator(
         }
     }
 
+    private suspend fun cacheEmptyNoTextMeta(
+        imageHash: String,
+        configFingerprint: String,
+        mangaId: Long?,
+    ) {
+        cache.putMeta(
+            imageHash = imageHash,
+            configFingerprint = configFingerprint,
+            meta = PageTranslationMeta(
+                imageHash = imageHash,
+                blocks = emptyList(),
+                engineUsed = "none",
+                translatedAtEpochMs = clock(),
+            ),
+            mangaId = mangaId,
+        )
+    }
+
+    private fun filterTranslatableBlocksAfterOcr(
+        rawRecognizedBlocks: List<TextBlock>,
+        pageWidth: Int,
+        pageHeight: Int,
+        sfxMode: SfxTranslationMode,
+        pageNumber: Int,
+    ): List<TextBlock> {
+        val classification = SfxTextClassifier.reclassifyBlocks(
+            blocks = rawRecognizedBlocks,
+            pageWidth = pageWidth,
+            pageHeight = pageHeight,
+        )
+        var skippedPureSymbolsCount = 0
+        val symbolFilteredBlocks = classification.blocks.filterNot { block ->
+            val pureSymbol = SfxTextClassifier.isPurePunctuationOrSymbol(block.originalText)
+            if (pureSymbol) {
+                skippedPureSymbolsCount++
+            }
+            pureSymbol
+        }
+        val preserveShortVocals = preferences.preserveShortVocals.get()
+        var preservedVocalsCount = 0
+        val vocalFilteredBlocks = if (preserveShortVocals) {
+            symbolFilteredBlocks.filterNot { block ->
+                val shouldPreserve = SfxTextClassifier.isShortVocalizationOrRepeatedSound(block.originalText)
+                if (shouldPreserve) {
+                    preservedVocalsCount++
+                }
+                shouldPreserve
+            }
+        } else {
+            symbolFilteredBlocks
+        }
+
+        debugLogger?.info(STAGE, pageNumber = pageNumber) {
+            "Classified ${classification.blocks.size} OCR blocks: " +
+                "bubble=${classification.bubbleDialogueCount}, " +
+                "freePromotedToDialogue=${classification.promotedFreeDialogueCount}, " +
+                "trueSfx=${classification.retainedSfxCount}, " +
+                "pureSymbols=$skippedPureSymbolsCount, " +
+                "preservedVocals=$preservedVocalsCount (sfxMode=$sfxMode)"
+        }
+
+        return filterBlocksForSfxMode(
+            blocks = vocalFilteredBlocks,
+            sfxMode = sfxMode,
+        )
+    }
+
+    private suspend fun renderAndCacheDirect(
+        originalBitmap: Bitmap,
+        blocks: List<TextBlock>,
+        fontScale: Float,
+        sfxMode: SfxTranslationMode,
+        imageHash: String,
+        configFingerprint: String,
+        renderFingerprint: String,
+        mangaId: Long?,
+    ) {
+        var renderedBitmap: Bitmap? = null
+        try {
+            currentCoroutineContext().ensureActive()
+            val rendered = imageTypesetter.render(originalBitmap, blocks, fontScale, sfxMode)
+            renderedBitmap = rendered
+            currentCoroutineContext().ensureActive()
+            val bytes = encodeBitmap(rendered)
+            cache.putRendered(
+                imageHash = imageHash,
+                configFingerprint = configFingerprint,
+                renderFingerprint = renderFingerprint,
+                bytes = bytes,
+                mangaId = mangaId,
+            )
+            val maxSizeMb = preferences.cacheMaxSizeMb.get()
+            if (maxSizeMb > 0) {
+                val _ = cache.enforceSizeLimit(
+                    maxBytes = maxSizeMb.toLong() * BYTES_PER_MB,
+                    protectedIds = preferences.protectedMangaIdSet(),
+                )
+            }
+        } finally {
+            if (renderedBitmap != null && renderedBitmap !== originalBitmap) {
+                renderedBitmap.recycle()
+            }
+            originalBitmap.recycle()
+        }
+    }
+
     private suspend fun renderAndCache(
         originalBitmap: Bitmap,
         blocks: List<TextBlock>,
@@ -949,17 +1217,21 @@ class TranslationCoordinator(
         }
     }
 
-    private fun recordDialogueHistory(
-        key: PageKey,
-        sessionToken: Long,
-        blocks: List<TextBlock>,
-    ) {
-        val lines = blocks
+    private fun extractDialogueHistoryLines(blocks: List<TextBlock>): List<String> {
+        return blocks
             .asSequence()
             .filter { !it.isSfx && it.originalText.isNotBlank() && it.translatedText.isNotBlank() }
             .take(MAX_CONTEXT_LINES_PER_PAGE)
             .map { "${it.originalText.trim()} => ${it.translatedText.trim()}" }
             .toList()
+    }
+
+    private fun recordDialogueHistory(
+        key: PageKey,
+        sessionToken: Long,
+        blocks: List<TextBlock>,
+    ) {
+        val lines = extractDialogueHistoryLines(blocks)
         if (lines.isEmpty()) return
 
         synchronized(sessionLock) {

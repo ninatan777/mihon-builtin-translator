@@ -291,4 +291,46 @@ class SfxTextClassifierTest {
         result.bubbleDialogueCount shouldBe 1
         result.retainedSfxCount shouldBe 3
     }
+
+    @Test
+    fun `raised 0_78 L3 spiky-bubble threshold and pure-punctuation symbol skip match field calibration`() {
+        val blocks = listOf(
+            // Spiky burst-bubble SFX with ocrConfidence = 0.75 (< 0.78), 0 Kanji, coreLen = 4 (<= 5) -> SFX
+            TextBlock(
+                id = 1,
+                left = 80f,
+                top = 80f,
+                right = 150f,
+                bottom = 200f,
+                isVertical = true,
+                originalText = "ドゴォ！！",
+                ocrConfidence = 0.75f,
+                isSfx = false,
+            ),
+            // 6-kana sentence inside bubble at 0.75 (> coreLen 5) -> stays dialogue
+            TextBlock(
+                id = 2,
+                left = 220f,
+                top = 80f,
+                right = 290f,
+                bottom = 240f,
+                isVertical = true,
+                originalText = "どういうこと？",
+                ocrConfidence = 0.75f,
+                isSfx = false,
+            ),
+        )
+
+        val reclassified = SfxTextClassifier.reclassifyBlocks(blocks, pageWidth = 1000, pageHeight = 1500)
+        reclassified.blocks[0].isSfx shouldBe true
+        reclassified.blocks[1].isSfx shouldBe false
+
+        // Pure punctuation / symbol-only bubbles (`coreLen == 0`)
+        for (symbolOnly in listOf("…", "……", "！？", "!?", "♡", "♥♥", "♪", "ーーー", "〜！")) {
+            SfxTextClassifier.isPurePunctuationOrSymbol(symbolOnly) shouldBe true
+        }
+        for (withCoreChars in listOf("あっ！", "え？", "ブラが…", "待って", "12")) {
+            SfxTextClassifier.isPurePunctuationOrSymbol(withCoreChars) shouldBe false
+        }
+    }
 }

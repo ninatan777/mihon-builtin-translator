@@ -15,6 +15,7 @@ import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mihon.feature.translation.data.debug.TranslationDebugLogger
+import mihon.feature.translation.data.font.TranslationFontManager
 import mihon.feature.translation.data.vision.TypesetterLayout.BackingStyle
 import mihon.feature.translation.data.vision.TypesetterLayout.TextLayoutPlan
 import mihon.feature.translation.domain.engine.ImageTypesetter
@@ -28,6 +29,7 @@ import kotlin.time.TimeSource
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
 class CanvasTypesetter(
+    private val fontManager: TranslationFontManager,
     private val debugLogger: TranslationDebugLogger,
 ) : ImageTypesetter {
 
@@ -46,8 +48,9 @@ class CanvasTypesetter(
         }
 
         val canvas = Canvas(output)
+        val activeTypeface = fontManager.currentTypeface()
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            typeface = activeTypeface
             style = Paint.Style.FILL
         }
         val strokePaint = Paint(fillPaint).apply {

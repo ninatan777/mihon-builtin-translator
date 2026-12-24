@@ -47,7 +47,10 @@ import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
+import mihon.feature.translation.data.font.TranslationFontManager
 import mihon.feature.translation.data.model.TranslationModelManager
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateManager
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateWorker
 import mihon.feature.translation.data.translator.LocalLlamaTranslator
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.di.TranslationBindings
@@ -79,6 +82,7 @@ interface AppGraph : ViewModelGraph {
     fun inject(backupCreateWorker: BackupCreateWorker)
     fun inject(delayedTrackingUpdateWorker: DelayedTrackingUpdateWorker)
     fun inject(downloadWorker: DownloadWorker)
+    fun inject(chapterPretranslateWorker: ChapterPretranslateWorker)
     fun inject(notificationReceiver: NotificationReceiver)
     fun inject(notificationReceiver: SecureActivityDelegateImpl)
     fun inject(extensionInstallActivity: ExtensionInstallActivity)
@@ -122,6 +126,8 @@ interface AppGraph : ViewModelGraph {
     val localLlamaTranslator: LocalLlamaTranslator
     val translationDebugLogger: TranslationDebugLogger
     val translationModelManager: TranslationModelManager
+    val translationFontManager: TranslationFontManager
+    val chapterPretranslateManager: ChapterPretranslateManager
 
     val json: Json
     val protoBuf: ProtoBuf

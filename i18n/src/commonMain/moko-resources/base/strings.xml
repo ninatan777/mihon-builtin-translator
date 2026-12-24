@@ -1277,4 +1277,25 @@
     <string name="pref_translation_debug_clear">Clear</string>
     <string name="pref_translation_debug_cleared">Translation debug logs cleared</string>
     <string name="translation_debug_overlay_title">Translation debug</string>
+    <string name="pref_translation_manga_glossary_ai_extract">AI extract glossary</string>
+    <string name="pref_translation_manga_glossary_ai_extracting">Extracting terms…</string>
+    <string name="pref_translation_manga_glossary_ai_extract_added">Added %1$d new terms for review</string>
+    <string name="pref_translation_manga_glossary_ai_extract_none">No new proper nouns found yet</string>
+    <string name="pref_translation_manga_glossary_ai_extract_failed">Extraction failed: %1$s</string>
+    <string name="pref_translation_comic_font">Comic font</string>
+    <string name="pref_translation_comic_font_default_summary">System default bold sans</string>
+    <string name="pref_translation_comic_font_custom_summary">Custom font: %1$s</string>
+    <string name="pref_translation_comic_font_imported_toast">Imported comic font: %1$s</string>
+    <string name="pref_translation_comic_font_invalid_toast">Invalid font file (expected .ttf, .otf, or .ttc)</string>
+    <string name="pref_translation_comic_font_reset">Reset comic font to default</string>
+    <string name="pref_translation_comic_font_reset_toast">Reset comic font to system default</string>
+    <string name="action_pretranslate_chapters">Pre-translate</string>
+    <string name="translation_pretranslate_enqueued_toast">Queued %1$d chapter(s) for background pre-translation</string>
+    <string name="translation_pretranslate_models_missing_toast">Please download on-device OCR models in Settings → Translation first</string>
+    <string name="pref_translation_pretranslate_active_title">Background chapter pre-translation</string>
+    <string name="translation_pretranslate_notification_title">Pre-translating chapters</string>
+    <string name="translation_pretranslate_notification_title_manga">Pre-translating: %1$s</string>
+    <string name="translation_pretranslate_preparing">Loading chapter pages…</string>
+    <string name="translation_pretranslate_notification_progress">%1$s • Page %2$d/%3$d (Chapter %4$d/%5$d)</string>
+    <string name="pref_translation_pretranslate_stats_summary">Translated %1$d • Cached %2$d • Skipped %3$d</string>
 </resources>

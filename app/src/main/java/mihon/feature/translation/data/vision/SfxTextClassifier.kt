@@ -19,8 +19,8 @@ internal object SfxTextClassifier {
     const val GIANT_SFX_FREE_TEXT_PAGE_WIDTH_RATIO = 0.11f
     const val GIANT_SFX_BUBBLE_PAGE_WIDTH_RATIO = 0.16f
 
-    const val DISTORTED_BUBBLE_SFX_OCR_CONFIDENCE_LIMIT = 0.72f
-    const val DISTORTED_BUBBLE_SFX_MAX_CORE_LEN = 6
+    const val DISTORTED_BUBBLE_SFX_OCR_CONFIDENCE_LIMIT = 0.78f
+    const val DISTORTED_BUBBLE_SFX_MAX_CORE_LEN = 5
 
     // Exclamation and question marks (!/！/?/？) are intentionally excluded so stylized SFX
     // like "ゴッ!!" or "ドーン！？" are never promoted to dialogue in `text_free`.
@@ -225,13 +225,23 @@ internal object SfxTextClassifier {
 
     /**
      * Layer 3 (distorted spiky/burst-bubble SFX): catches stylized hand-drawn SFX inside burst bubbles
-     * where Manga-OCR confidence is low (`< 0.72`), there is 0 Kanji, and core length is `<= 6`.
+     * where Manga-OCR confidence is low (`< 0.78`), there is 0 Kanji, and core length is `<= 5`.
      */
     internal fun isDistortedBurstBubbleSfx(block: TextBlock): Boolean {
         if (block.ocrConfidence >= DISTORTED_BUBBLE_SFX_OCR_CONFIDENCE_LIMIT) return false
         val stats = countTextStats(block.originalText)
         if (stats.coreLen == 0 || stats.coreLen > DISTORTED_BUBBLE_SFX_MAX_CORE_LEN) return false
         return stats.kanjiCount == 0
+    }
+
+    /**
+     * Returns true when [text] contains zero alphanumeric or CJK core characters (e.g. standalone `…`, `！？`, `♡`),
+     * so original punctuation/symbol artwork can be kept untouched with zero LLM cost.
+     */
+    fun isPurePunctuationOrSymbol(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return true
+        return countTextStats(trimmed).coreLen == 0
     }
 
     private data class TextCoreStats(

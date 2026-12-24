@@ -49,8 +49,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -483,6 +485,7 @@ class ReaderActivity : BaseActivity() {
                 is ReaderViewModel.Dialog.MangaGlossary -> {
                     MangaGlossaryDialog(
                         initialGlossary = remember { viewModel.getMangaGlossaryRaw() },
+                        onExtractGlossary = viewModel::extractMangaGlossaryForEditor,
                         onConfirm = { raw ->
                             viewModel.saveMangaGlossary(raw)
                             onDismissRequest()
@@ -1414,10 +1417,19 @@ private fun ReaderTranslationDebugOverlay(
 @Composable
 private fun MangaGlossaryDialog(
     initialGlossary: String,
+    onExtractGlossary: suspend (String) -> Result<
+        mihon.feature.translation.data.translator.OpenAiCompatibleTranslator.GlossaryMergeResult,
+        >,
     onConfirm: (String) -> Unit,
     onDismissRequest: () -> Unit,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
     val textFieldState = rememberTextFieldState(initialGlossary)
+    var isExtracting by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var isStatusError by remember { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = onDismissRequest,
         title = {
@@ -1432,6 +1444,74 @@ private fun MangaGlossaryDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                FilledTonalButton(
+                    enabled = !isExtracting,
+                    onClick = {
+                        isExtracting = true
+                        statusMessage = null
+                        isStatusError = false
+                        val draftSnapshot = textFieldState.text.toString()
+                        scope.launch {
+                            val result = onExtractGlossary(draftSnapshot)
+                            isExtracting = false
+                            result.fold(
+                                onSuccess = { outcome ->
+                                    if (outcome.addedCount > 0) {
+                                        textFieldState.setTextAndPlaceCursorAtEnd(outcome.mergedRaw)
+                                        statusMessage = context.stringResource(
+                                            MR.strings.pref_translation_manga_glossary_ai_extract_added,
+                                            outcome.addedCount,
+                                        )
+                                    } else {
+                                        statusMessage = context.stringResource(
+                                            MR.strings.pref_translation_manga_glossary_ai_extract_none,
+                                        )
+                                    }
+                                    isStatusError = false
+                                },
+                                onFailure = { err ->
+                                    val reason = formatGlossaryExtractError(context, err)
+                                    statusMessage = context.stringResource(
+                                        MR.strings.pref_translation_manga_glossary_ai_extract_failed,
+                                        reason,
+                                    )
+                                    isStatusError = true
+                                },
+                            )
+                        }
+                    },
+                ) {
+                    if (isExtracting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .size(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            tachiyomi.presentation.core.i18n.stringResource(
+                                MR.strings.pref_translation_manga_glossary_ai_extracting,
+                            ),
+                        )
+                    } else {
+                        Text(
+                            tachiyomi.presentation.core.i18n.stringResource(
+                                MR.strings.pref_translation_manga_glossary_ai_extract,
+                            ),
+                        )
+                    }
+                }
+                statusMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isStatusError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
+                }
                 OutlinedTextField(
                     state = textFieldState,
                     lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 4, maxHeightInLines = 10),
@@ -1440,7 +1520,10 @@ private fun MangaGlossaryDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(textFieldState.text.toString()) }) {
+            TextButton(
+                enabled = !isExtracting,
+                onClick = { onConfirm(textFieldState.text.toString()) },
+            ) {
                 Text(tachiyomi.presentation.core.i18n.stringResource(MR.strings.action_save))
             }
         },
@@ -1450,6 +1533,26 @@ private fun MangaGlossaryDialog(
             }
         },
     )
+}
+
+private fun formatGlossaryExtractError(context: Context, error: Throwable): String {
+    return when (error) {
+        is mihon.feature.translation.domain.model.TranslationFailure.AuthError -> if (error.isMissingApiKey) {
+            context.stringResource(MR.strings.translation_error_api_key_missing)
+        } else {
+            context.stringResource(MR.strings.translation_error_auth_failed)
+        }
+        is mihon.feature.translation.domain.model.TranslationFailure.RateLimited ->
+            context.stringResource(MR.strings.translation_error_rate_limited)
+        is mihon.feature.translation.domain.model.TranslationFailure.ContentFiltered ->
+            context.stringResource(MR.strings.translation_error_content_filtered)
+        is mihon.feature.translation.domain.model.TranslationFailure.NetworkError ->
+            context.stringResource(MR.strings.translation_error_network)
+        is mihon.feature.translation.domain.model.TranslationFailure.ParseError ->
+            context.stringResource(MR.strings.translation_error_parse)
+        else -> error.message?.takeIf { it.isNotBlank() }
+            ?: context.stringResource(MR.strings.translation_error_unknown)
+    }
 }
 
 private const val NANOS_PER_SECOND = 1_000_000_000f

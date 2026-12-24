@@ -78,9 +78,11 @@ import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.data.cache.ChapterCache
+import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationCoordinator
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
+import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.domain.model.TranslationStatus
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.system.logcat
@@ -134,6 +136,8 @@ class ReaderViewModel(
     private val chapterCache: ChapterCache,
     private val downloadCache: DownloadCache,
     private val translationCoordinator: TranslationCoordinator,
+    private val translationCache: TranslationCache,
+    private val openAiCompatibleTranslator: OpenAiCompatibleTranslator,
     val translationPreferences: TranslationPreferences,
     val translationDebugLogger: TranslationDebugLogger,
 ) : ViewModel() {
@@ -1005,7 +1009,10 @@ class ReaderViewModel(
                     translationPreferences.fontScale.changes(),
                     translationPreferences.sfxMode.changes(),
                     translationPreferences.preserveShortVocals.changes(),
-                ) { scale, sfx, preserveVocals -> Triple(scale, sfx, preserveVocals) }
+                    translationPreferences.customFontFileName.changes(),
+                ) { scale, sfx, preserveVocals, customFont ->
+                    listOf(scale, sfx, preserveVocals, customFont)
+                }
                     .drop(1)
                     .collect {
                         if (state.value.translationEnabled) {
@@ -1132,6 +1139,28 @@ class ReaderViewModel(
         }
         if (state.value.translationEnabled) {
             activePage?.let { retranslatePage(it) }
+        }
+    }
+
+    suspend fun extractMangaGlossaryForEditor(
+        currentDraftRaw: String,
+    ): Result<OpenAiCompatibleTranslator.GlossaryMergeResult> {
+        val currentManga = manga
+        val sampleLines = translationCache.gatherTranslatedSampleLines(mangaId)
+        val existingTerms = LinkedHashMap<String, String>().apply {
+            putAll(translationPreferences.parseGlossary(translationPreferences.glossaryRaw.get()))
+            putAll(translationPreferences.parseGlossary(currentDraftRaw))
+        }
+        return openAiCompatibleTranslator.extractMangaGlossary(
+            mangaTitle = currentManga?.title,
+            mangaDescription = currentManga?.description,
+            sampleLines = sampleLines,
+            existingGlossary = existingTerms,
+        ).map { extracted ->
+            OpenAiCompatibleTranslator.mergeExtractedGlossaryIntoRaw(
+                existingRaw = currentDraftRaw,
+                extracted = extracted,
+            )
         }
     }
 

@@ -257,4 +257,65 @@ class TranslationCacheTest {
         reloaded.totalSizeBytes() shouldBe 0L
         reloaded.cachedMangaSummary() shouldBe emptyMap()
     }
+
+    @Test
+    fun `gatherTranslatedSampleLines collects unique non-SFX dialogue lines for target manga only`() = runTest {
+        val cache = createCache()
+        val fp = "cfg_sample"
+
+        val manga1Page = PageTranslationMeta(
+            imageHash = "m1_p1",
+            blocks = listOf(
+                TextBlock(
+                    id = 1,
+                    left = 0f,
+                    top = 0f,
+                    right = 50f,
+                    bottom = 120f,
+                    isVertical = true,
+                    originalText = "天草先輩！",
+                    translatedText = "天草学长！",
+                    isSfx = false,
+                ),
+                TextBlock(
+                    id = 2,
+                    left = 60f,
+                    top = 0f,
+                    right = 100f,
+                    bottom = 120f,
+                    isVertical = true,
+                    originalText = "ドキッ",
+                    translatedText = "扑通",
+                    isSfx = true,
+                ),
+            ),
+            engineUsed = "deepseek-chat",
+            translatedAtEpochMs = nowEpochMs,
+        )
+        val manga2Page = PageTranslationMeta(
+            imageHash = "m2_p1",
+            blocks = listOf(
+                TextBlock(
+                    id = 1,
+                    left = 0f,
+                    top = 0f,
+                    right = 50f,
+                    bottom = 120f,
+                    isVertical = true,
+                    originalText = "別の漫画の台詞",
+                    translatedText = "另一部漫画的台词",
+                    isSfx = false,
+                ),
+            ),
+            engineUsed = "deepseek-chat",
+            translatedAtEpochMs = nowEpochMs,
+        )
+
+        cache.putMeta("m1_p1", fp, manga1Page, mangaId = 101L)
+        cache.putMeta("m2_p1", fp, manga2Page, mangaId = 202L)
+
+        cache.gatherTranslatedSampleLines(mangaId = 101L) shouldBe listOf("天草先輩！ => 天草学长！")
+        cache.gatherTranslatedSampleLines(mangaId = 202L) shouldBe listOf("別の漫画の台詞 => 另一部漫画的台词")
+        cache.gatherTranslatedSampleLines(mangaId = 999L) shouldBe emptyList()
+    }
 }
