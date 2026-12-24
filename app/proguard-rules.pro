@@ -70,6 +70,14 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
+-keep,includedescriptorclasses class mihon.feature.translation.**$$serializer { *; }
+-keepclassmembers class mihon.feature.translation.** {
+    *** Companion;
+}
+-keepclasseswithmembers class mihon.feature.translation.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
 -keep class kotlinx.serialization.**
 -keepclassmembers class kotlinx.serialization.** {
     <methods>;
