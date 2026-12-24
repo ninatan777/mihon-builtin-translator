@@ -5,8 +5,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Typeface
-import androidx.core.graphics.get
 import androidx.core.graphics.withTranslation
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
@@ -16,7 +14,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.font.TranslationFontManager
-import mihon.feature.translation.data.vision.TypesetterLayout.BackingStyle
+import mihon.feature.translation.data.vision.TypesetterInpainter.InpaintMode
+import mihon.feature.translation.data.vision.TypesetterInpainter.NormalizedBox
 import mihon.feature.translation.data.vision.TypesetterLayout.TextLayoutPlan
 import mihon.feature.translation.domain.engine.ImageTypesetter
 import mihon.feature.translation.domain.model.SfxTranslationMode
@@ -58,30 +57,57 @@ class CanvasTypesetter(
             strokeJoin = Paint.Join.ROUND
             strokeCap = Paint.Cap.ROUND
         }
-        val backingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
 
         val imageWidth = output.width
         val imageHeight = output.height
+        var bubbleFilledCount = 0
+        var strokeInpaintedCount = 0
 
         for (block in renderable) {
-            val rect = clampBlockRect(block, imageWidth, imageHeight) ?: continue
-            val borderPixels = sampleBorderRing(output, rect)
-            val sample = TypesetterLayout.analyzeBorderPixels(
-                pixels = borderPixels,
+            val clampedBox = clampBlockBox(block, imageWidth, imageHeight) ?: continue
+            val roi = TypesetterInpainter.computeRoiBounds(clampedBox, imageWidth, imageHeight) ?: continue
+            val roiW = roi.width
+            val roiH = roi.height
+            val roiPixels = IntArray(roiW * roiH)
+            output.getPixels(roiPixels, 0, roiW, roi.left, roi.top, roiW, roiH)
+
+            val inpaint = TypesetterInpainter.inpaintRoi(
+                roiPixels = roiPixels,
+                roiWidth = roiW,
+                roiHeight = roiH,
+                roiLeft = roi.left,
+                roiTop = roi.top,
+                blockRect = clampedBox,
+                isFreeText = block.isFreeText,
+                isSfx = block.isSfx,
+                sfxMode = sfxMode,
                 explicitBackgroundColor = block.backgroundColor,
                 explicitTextColor = block.textColor,
             )
-            val backingStyle = TypesetterLayout.resolveBackingStyle(block, sample, sfxMode)
 
-            drawBacking(canvas, rect, sample, backingStyle, backingPaint)
+            if (inpaint.modifiedPixelCount > 0) {
+                output.setPixels(roiPixels, 0, roiW, roi.left, roi.top, roiW, roiH)
+            }
+            when (inpaint.mode) {
+                InpaintMode.BUBBLE_INTERIOR_FILL -> bubbleFilledCount++
+                InpaintMode.STROKE_MASK_INPAINT -> strokeInpaintedCount++
+                InpaintMode.NO_ERASE_FLOATING -> Unit
+            }
 
+            val layoutRect = RectF(
+                inpaint.layoutBox.left,
+                inpaint.layoutBox.top,
+                inpaint.layoutBox.right,
+                inpaint.layoutBox.bottom,
+            )
             val vertical = TypesetterLayout.shouldUseVerticalLayout(block)
             val plan = TypesetterLayout.computeOptimalLayout(
                 text = block.translatedText,
-                boxWidth = rect.width(),
-                boxHeight = rect.height(),
+                boxWidth = layoutRect.width(),
+                boxHeight = layoutRect.height(),
                 vertical = vertical,
                 fontScale = fontScale,
                 measureTextWidth = { str, sizePx ->
@@ -90,106 +116,148 @@ class CanvasTypesetter(
                 },
             )
 
-            val needsStroke = backingStyle != BackingStyle.SOLID_BUBBLE
+            val drawStroke = inpaint.mode != InpaintMode.BUBBLE_INTERIOR_FILL
+            val strokeRatio = if (inpaint.mode == InpaintMode.NO_ERASE_FLOATING) {
+                FLOATING_NO_ERASE_STROKE_RATIO
+            } else {
+                INPAINTED_FLOATING_STROKE_RATIO
+            }
+            val strokeWidthPx = if (drawStroke) {
+                max(MIN_STROKE_WIDTH_PX, plan.fontSizePx * strokeRatio)
+            } else {
+                0f
+            }
+
+            if (inpaint.mode == InpaintMode.STROKE_MASK_INPAINT && inpaint.needsClutterGlow) {
+                drawTightFeatheredTextGlow(
+                    canvas = canvas,
+                    rect = layoutRect,
+                    plan = plan,
+                    glowBaseColor = inpaint.strokeColor,
+                    fillPaint = fillPaint,
+                    glowPaint = glowPaint,
+                )
+            }
+
             drawTextPlan(
                 canvas = canvas,
-                rect = rect,
+                rect = layoutRect,
                 plan = plan,
-                textColor = sample.textColor,
-                strokeColor = sample.dominantColor,
-                drawStroke = needsStroke,
+                textColor = inpaint.textColor,
+                strokeColor = inpaint.strokeColor,
+                drawStroke = drawStroke,
+                strokeWidthPx = strokeWidthPx,
                 fillPaint = fillPaint,
                 strokePaint = strokePaint,
             )
         }
 
         debugLogger.debug("TYPESET") {
-            "Rendered ${renderable.size} blocks on ${imageWidth}x$imageHeight " +
-                "fontScale=$fontScale sfx=$sfxMode in ${mark.elapsedNow().inWholeMilliseconds}ms"
+            "Rendered ${renderable.size} blocks (bubble=$bubbleFilledCount, inpaint=$strokeInpaintedCount) " +
+                "on ${imageWidth}x$imageHeight fontScale=$fontScale sfx=$sfxMode " +
+                "in ${mark.elapsedNow().inWholeMilliseconds}ms"
         }
         output
     }
 
-    private fun clampBlockRect(block: TextBlock, imageWidth: Int, imageHeight: Int): RectF? {
+    private fun clampBlockBox(block: TextBlock, imageWidth: Int, imageHeight: Int): NormalizedBox? {
         val left = block.left.coerceIn(0f, imageWidth.toFloat())
         val top = block.top.coerceIn(0f, imageHeight.toFloat())
         val right = block.right.coerceIn(0f, imageWidth.toFloat())
         val bottom = block.bottom.coerceIn(0f, imageHeight.toFloat())
         if (right - left < 4f || bottom - top < 4f) return null
-        return RectF(left, top, right, bottom)
+        return NormalizedBox(left = left, top = top, right = right, bottom = bottom)
     }
 
-    private fun sampleBorderRing(bitmap: Bitmap, rect: RectF): IntArray {
-        val width = bitmap.width
-        val height = bitmap.height
-        if (width <= 0 || height <= 0) return IntArray(0)
-
-        val margin = max(2, (min(rect.width(), rect.height()) * 0.05f).toInt())
-        val x0 = (rect.left.toInt() - margin).coerceIn(0, width - 1)
-        val y0 = (rect.top.toInt() - margin).coerceIn(0, height - 1)
-        val x1 = (rect.right.toInt() + margin).coerceIn(0, width - 1)
-        val y1 = (rect.bottom.toInt() + margin).coerceIn(0, height - 1)
-
-        val stepX = max(1, (x1 - x0) / 16)
-        val stepY = max(1, (y1 - y0) / 16)
-        val samples = ArrayList<Int>(72)
-
-        var x = x0
-        while (x <= x1) {
-            samples.add(bitmap[x, y0])
-            samples.add(bitmap[x, y1])
-            x += stepX
-        }
-        var y = y0 + stepY
-        while (y < y1) {
-            samples.add(bitmap[x0, y])
-            samples.add(bitmap[x1, y])
-            y += stepY
-        }
-
-        return samples.toIntArray()
-    }
-
-    private fun drawBacking(
+    /**
+     * Draws a tight 3-step feathered glow strictly around the laid-out glyph columns/lines (never a loose box
+     * over the full detection rect) when unbubbled text sits over extreme high-variance artwork clutter.
+     */
+    private fun drawTightFeatheredTextGlow(
         canvas: Canvas,
         rect: RectF,
-        sample: TypesetterLayout.BackgroundSample,
-        backingStyle: BackingStyle,
-        backingPaint: Paint,
+        plan: TextLayoutPlan,
+        glowBaseColor: Int,
+        fillPaint: Paint,
+        glowPaint: Paint,
     ) {
-        if (backingStyle == BackingStyle.FLOATING_STROKE_ONLY) return
+        fillPaint.textSize = plan.fontSizePx
+        val capsuleScratch = RectF()
 
-        val padRatio = if (backingStyle == BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE) {
-            SOFT_BACKING_PADDING_RATIO
-        } else {
-            SOLID_BACKING_PADDING_RATIO
-        }
-        val pad = min(rect.width(), rect.height()) * padRatio
-        val padded = RectF(
-            (rect.left - pad).coerceAtLeast(0f),
-            (rect.top - pad).coerceAtLeast(0f),
-            (rect.right + pad).coerceAtMost(canvas.width.toFloat()),
-            (rect.bottom + pad).coerceAtMost(canvas.height.toFloat()),
-        )
+        when (plan) {
+            is TextLayoutPlan.Vertical -> {
+                val totalWidth = plan.totalWidthPx
+                val startRightCenterX = rect.centerX() + (totalWidth * 0.5f) - (plan.columnSpacingPx * 0.5f)
+                val halfColW = plan.fontSizePx * 0.54f
 
-        when (backingStyle) {
-            BackingStyle.SOLID_BUBBLE -> {
-                backingPaint.color = sample.dominantColor
-                val aspect = padded.width() / padded.height().coerceAtLeast(1f)
-                if (aspect in 0.65f..1.5f) {
-                    val cornerRadius = min(padded.width(), padded.height()) * 0.28f
-                    canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
-                } else {
-                    val cornerRadius = min(padded.width(), padded.height()) * 0.22f
-                    canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
+                for ((colIndex, column) in plan.columns.withIndex()) {
+                    if (column.isEmpty()) continue
+                    val colCenterX = startRightCenterX - colIndex * plan.columnSpacingPx
+                    val colHeight = plan.columnHeightPx(column)
+                    val topY = rect.centerY() - colHeight * 0.5f
+                    val botY = topY + colHeight
+                    drawFeatheredCapsuleLayers(
+                        canvas = canvas,
+                        coreLeft = colCenterX - halfColW,
+                        coreTop = topY - plan.fontSizePx * 0.12f,
+                        coreRight = colCenterX + halfColW,
+                        coreBottom = botY + plan.fontSizePx * 0.12f,
+                        fontSizePx = plan.fontSizePx,
+                        glowBaseColor = glowBaseColor,
+                        glowPaint = glowPaint,
+                        scratch = capsuleScratch,
+                    )
                 }
             }
-            BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE -> {
-                backingPaint.color = TypesetterLayout.withAlpha(sample.dominantColor, SOFT_BACKING_ALPHA)
-                val cornerRadius = min(padded.width(), padded.height()) * 0.18f
-                canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
+            is TextLayoutPlan.Horizontal -> {
+                val totalHeight = plan.totalHeightPx
+                val centerX = rect.centerX()
+                val startLineTopY = rect.centerY() - totalHeight * 0.5f
+
+                for ((lineIndex, line) in plan.lines.withIndex()) {
+                    if (line.isEmpty()) continue
+                    val lineW = fillPaint.measureText(line)
+                    if (lineW <= 0f) continue
+                    val topY = startLineTopY + lineIndex * plan.lineHeightPx
+                    val botY = topY + plan.lineHeightPx
+                    drawFeatheredCapsuleLayers(
+                        canvas = canvas,
+                        coreLeft = centerX - lineW * 0.5f - plan.fontSizePx * 0.12f,
+                        coreTop = topY,
+                        coreRight = centerX + lineW * 0.5f + plan.fontSizePx * 0.12f,
+                        coreBottom = botY,
+                        fontSizePx = plan.fontSizePx,
+                        glowBaseColor = glowBaseColor,
+                        glowPaint = glowPaint,
+                        scratch = capsuleScratch,
+                    )
+                }
             }
-            BackingStyle.FLOATING_STROKE_ONLY -> Unit
+        }
+    }
+
+    private fun drawFeatheredCapsuleLayers(
+        canvas: Canvas,
+        coreLeft: Float,
+        coreTop: Float,
+        coreRight: Float,
+        coreBottom: Float,
+        fontSizePx: Float,
+        glowBaseColor: Int,
+        glowPaint: Paint,
+        scratch: RectF,
+    ) {
+        for (layer in 0 until GLOW_FEATHER_EXPANSIONS.size) {
+            val expand = fontSizePx * GLOW_FEATHER_EXPANSIONS[layer]
+            scratch.set(
+                (coreLeft - expand).coerceAtLeast(0f),
+                (coreTop - expand).coerceAtLeast(0f),
+                (coreRight + expand).coerceAtMost(canvas.width.toFloat()),
+                (coreBottom + expand).coerceAtMost(canvas.height.toFloat()),
+            )
+            val radius = min(scratch.width(), scratch.height()) * 0.45f
+            glowPaint.color = TypesetterLayout.withAlpha(glowBaseColor, GLOW_FEATHER_ALPHAS[layer])
+            canvas.drawRoundRect(scratch, radius, radius, glowPaint)
         }
     }
 
@@ -200,6 +268,7 @@ class CanvasTypesetter(
         textColor: Int,
         strokeColor: Int,
         drawStroke: Boolean,
+        strokeWidthPx: Float,
         fillPaint: Paint,
         strokePaint: Paint,
     ) {
@@ -207,7 +276,7 @@ class CanvasTypesetter(
         fillPaint.color = textColor
         strokePaint.textSize = plan.fontSizePx
         strokePaint.color = strokeColor
-        strokePaint.strokeWidth = max(2.5f, plan.fontSizePx * 0.18f)
+        strokePaint.strokeWidth = strokeWidthPx
 
         val metrics = fillPaint.fontMetrics
         val glyphCenterOffsetY = -(metrics.ascent + metrics.descent) * 0.5f
@@ -320,8 +389,10 @@ class CanvasTypesetter(
     }
 
     companion object {
-        private const val SOLID_BACKING_PADDING_RATIO = 0.06f
-        private const val SOFT_BACKING_PADDING_RATIO = 0.08f
-        private const val SOFT_BACKING_ALPHA = 242
+        private const val MIN_STROKE_WIDTH_PX = 2.5f
+        private const val INPAINTED_FLOATING_STROKE_RATIO = 0.14f
+        private const val FLOATING_NO_ERASE_STROKE_RATIO = 0.18f
+        private val GLOW_FEATHER_EXPANSIONS = floatArrayOf(0.26f, 0.14f, 0.04f)
+        private val GLOW_FEATHER_ALPHAS = intArrayOf(34, 66, 98)
     }
 }

@@ -78,8 +78,11 @@ class SfxTextClassifierTest {
         result.promotedFreeDialogueCount shouldBe 1
         result.retainedSfxCount shouldBe 1
         result.blocks[0].isSfx shouldBe false
+        result.blocks[0].isFreeText shouldBe false
         result.blocks[1].isSfx shouldBe false
+        result.blocks[1].isFreeText shouldBe true
         result.blocks[2].isSfx shouldBe true
+        result.blocks[2].isFreeText shouldBe true
     }
 
     @Test

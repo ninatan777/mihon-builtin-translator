@@ -541,6 +541,6 @@ class TranslationPreferences(
         const val DEFAULT_CACHE_MAX_SIZE_MB = 500
         val CACHE_SIZE_PRESETS_MB: List<Int> = listOf(0, 100, 250, 500, 1024, 2048)
         const val CONFIG_CACHE_VERSION = "v8"
-        const val RENDER_CACHE_VERSION = "v5"
+        const val RENDER_CACHE_VERSION = "v6"
     }
 }

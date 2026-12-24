@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -518,12 +519,15 @@ class TranslationCoordinator(
                         translatedAtEpochMs = clock(),
                         isLocalFallback = batchResult.isLocalFallback,
                     )
-                    cache.putMeta(imageHash, configFingerprint, meta, mangaId = mangaId)
-                    preferences.recordTranslationUsage(
-                        isLocalFallback = batchResult.isLocalFallback,
-                        promptTokens = batchResult.promptTokens,
-                        completionTokens = batchResult.completionTokens,
-                    )
+                    withContext(NonCancellable) {
+                        cache.putMeta(imageHash, configFingerprint, meta, mangaId = mangaId)
+                        preferences.recordTranslationUsage(
+                            isLocalFallback = batchResult.isLocalFallback,
+                            promptTokens = batchResult.promptTokens,
+                            completionTokens = batchResult.completionTokens,
+                        )
+                    }
+                    currentCoroutineContext().ensureActive()
                     bitmapReleased = true
                     renderAndCacheDirect(
                         originalBitmap = originalBitmap,
@@ -624,7 +628,13 @@ class TranslationCoordinator(
         )
         val baseEndIndex = min(chapterPages.lastIndex, currentIndex + preloadCount)
         val targetRequests = ArrayList<QueuedRequest>(preloadCount + 1)
-        val windowKeys = HashSet<PageKey>(preloadCount + MAX_NOTEXT_PRELOAD_EXTENSION + 1)
+        val windowKeys = HashSet<PageKey>(preloadCount + MAX_NOTEXT_PRELOAD_EXTENSION + 2)
+
+        // Retain 1-page backward grace window so back-and-forth page-turn jitter never aborts an in-flight request.
+        if (currentIndex > 0) {
+            val graceTargetPage = chapterPages[currentIndex - 1].translationTarget
+            windowKeys.add(pageKeyOf(graceTargetPage, snapshot.mangaId))
+        }
 
         val currentTargetPage = chapterPages[currentIndex].translationTarget
         val currentKey = pageKeyOf(currentTargetPage, snapshot.mangaId)
@@ -714,12 +724,20 @@ class TranslationCoordinator(
         forceReenqueueFreshPages: Boolean,
         cancelActiveOutsideWindow: Boolean,
     ) {
+        val targetKeys = plan.targetRequests.mapTo(HashSet(plan.targetRequests.size)) { it.key }
         val staleKeys = pendingQueue.entries
             .filter { (k, req) -> k !in plan.windowKeys || req.sessionToken != sessionToken }
             .map { it.key }
         for (staleKey in staleKeys) {
             val removed = pendingQueue.remove(staleKey)
             resetIfInFlight(removed?.page)
+        }
+
+        // Demote any unstarted grace-window entry (currentIndex - 1) so currentIndex & forward preload run first.
+        for ((key, existingReq) in pendingQueue.entries.toList()) {
+            if (key !in targetKeys && existingReq.priority < GRACE_WINDOW_PRIORITY) {
+                pendingQueue[key] = existingReq.copy(priority = GRACE_WINDOW_PRIORITY)
+            }
         }
 
         if (
@@ -1096,17 +1114,17 @@ class TranslationCoordinator(
                 )
             }
 
-            if (!isSessionActive(request.sessionToken)) {
-                debugLogger?.info(STAGE, pageNumber = page.number) {
-                    "Discarded stale session translation result token=${request.sessionToken} " +
-                        "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
-                }
-                resetIfInFlight(page)
-                return@withContext
-            }
-
             when (batchResult) {
                 is TranslationBatchResult.Failure -> {
+                    currentCoroutineContext().ensureActive()
+                    if (!isSessionActive(request.sessionToken)) {
+                        debugLogger?.info(STAGE, pageNumber = page.number) {
+                            "Discarded stale session translation failure token=${request.sessionToken} " +
+                                "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
+                        }
+                        resetIfInFlight(page)
+                        return@withContext
+                    }
                     debugLogger?.warn(STAGE, pageNumber = page.number) {
                         "Translation failed: ${batchResult.error.javaClass.simpleName} (${batchResult.error.message})"
                     }
@@ -1142,13 +1160,30 @@ class TranslationCoordinator(
                         translatedAtEpochMs = clock(),
                         isLocalFallback = batchResult.isLocalFallback,
                     )
-                    cache.putMeta(imageHash, configFingerprint, meta, mangaId = request.mangaId)
+                    val allowMetaPersist = isSessionActive(request.sessionToken) ||
+                        preferences.cacheAutoCleanPolicy.get() ==
+                        TranslationCacheAutoCleanPolicy.SIZE_LIMIT_ONLY ||
+                        (request.mangaId != null && preferences.isCacheProtected(request.mangaId))
+                    if (allowMetaPersist) {
+                        withContext(NonCancellable) {
+                            cache.putMeta(imageHash, configFingerprint, meta, mangaId = request.mangaId)
+                            preferences.recordTranslationUsage(
+                                isLocalFallback = batchResult.isLocalFallback,
+                                promptTokens = batchResult.promptTokens,
+                                completionTokens = batchResult.completionTokens,
+                            )
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (!isSessionActive(request.sessionToken)) {
+                        debugLogger?.info(STAGE, pageNumber = page.number) {
+                            "Discarded stale session translation result token=${request.sessionToken} " +
+                                "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
+                        }
+                        resetIfInFlight(page)
+                        return@withContext
+                    }
                     recordDialogueHistory(request.key, request.sessionToken, translatedBlocks)
-                    preferences.recordTranslationUsage(
-                        isLocalFallback = batchResult.isLocalFallback,
-                        promptTokens = batchResult.promptTokens,
-                        completionTokens = batchResult.completionTokens,
-                    )
 
                     page.translationStateFlow.value = TranslationStatus.Rendering
                     bitmapReleased = true
@@ -1431,6 +1466,7 @@ class TranslationCoordinator(
         private const val STAGE = "COORD"
         const val OCR_MODELS_PENDING_REASON = "OCR models pending (M2)"
         const val MAX_NOTEXT_PRELOAD_EXTENSION = 4
+        private const val GRACE_WINDOW_PRIORITY = 100
         private const val LOCAL_ENGINE_LABEL = "Sakura-1.5B (Local)"
         private const val MAX_CONTEXT_LINES_PER_PAGE = 6
         private const val UNKNOWN_MANGA_ID = -1L

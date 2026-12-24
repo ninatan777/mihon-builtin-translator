@@ -17,6 +17,7 @@ data class TextBlock(
     val confidence: Float = 1f,
     val ocrConfidence: Float = 1f,
     val isSfx: Boolean = false,
+    val isFreeText: Boolean = false,
 ) {
     val width: Float
         get() = (right - left).coerceAtLeast(0f)

@@ -93,16 +93,25 @@ internal object SfxTextClassifier {
             )
         }
 
-        val initialFreeFlags = BooleanArray(blocks.size) { idx -> blocks[idx].isSfx }
+        val initialFreeFlags = BooleanArray(blocks.size) { idx ->
+            blocks[idx].isFreeText || blocks[idx].isSfx
+        }
         val hardStylizedSfxFlags = BooleanArray(blocks.size)
         val currentSfxFlags = BooleanArray(blocks.size) { idx ->
             val block = blocks[idx]
-            if (isGiantArtSfx(block, initialIsFree = block.isSfx, pageWidth = pageWidth, pageHeight = pageHeight) ||
+            val initialIsFree = initialFreeFlags[idx]
+            if (
+                isGiantArtSfx(
+                    block = block,
+                    initialIsFree = initialIsFree,
+                    pageWidth = pageWidth,
+                    pageHeight = pageHeight,
+                ) ||
                 isDistortedBurstBubbleSfx(block)
             ) {
                 hardStylizedSfxFlags[idx] = true
                 true
-            } else if (!block.isSfx) {
+            } else if (!initialIsFree) {
                 false
             } else {
                 classifyIsSfx(initialIsSfx = true, ocrText = block.originalText)
@@ -138,13 +147,18 @@ internal object SfxTextClassifier {
         val updated = blocks.mapIndexed { idx, block ->
             if (currentSfxFlags[idx]) {
                 retainedSfx++
-                if (block.isSfx) block else block.copy(isSfx = true)
+                val shouldMarkFree = block.isFreeText || initialFreeFlags[idx]
+                if (block.isSfx && block.isFreeText == shouldMarkFree) {
+                    block
+                } else {
+                    block.copy(isSfx = true, isFreeText = shouldMarkFree)
+                }
             } else if (!initialFreeFlags[idx]) {
                 bubbleDialogue++
                 block
             } else {
                 promotedFreeDialogue++
-                block.copy(isSfx = false)
+                block.copy(isSfx = false, isFreeText = true)
             }
         }
 

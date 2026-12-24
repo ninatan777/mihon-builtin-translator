@@ -82,13 +82,14 @@ class OpenAiCompatibleTranslator(
                 )
             }
 
+        val thinkingConfig = resolveThinkingConfig(endpointUrl = endpointUrl, model = model)
         debugLogger?.info(STAGE) {
             "POST $endpointUrl model=$model blocks=${activeBlocks.size} style=${context.style} " +
-                "glossary=${context.glossary.size} priorLines=${context.previousPagesContext.size}"
+                "glossary=${context.glossary.size} priorLines=${context.previousPagesContext.size} " +
+                "thinking=${thinkingConfig?.type ?: "default"}"
         }
         val requestStart = TimeSource.Monotonic.markNow()
 
-        val thinkingConfig = resolveThinkingConfig(endpointUrl = endpointUrl, model = model)
         val requestPayload = ChatCompletionRequest(
             model = model,
             temperature = 0.2,
@@ -406,7 +407,7 @@ class OpenAiCompatibleTranslator(
 
         debugLogger?.info(STAGE) {
             "POST $endpointUrl glossary-extract model=$model samples=${cleanSamples.size} " +
-                "existing=${existingGlossary.size}"
+                "existing=${existingGlossary.size} thinking=${thinkingConfig?.type ?: "default"}"
         }
         val requestStart = TimeSource.Monotonic.markNow()
         val request = POST(

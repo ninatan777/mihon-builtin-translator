@@ -201,11 +201,13 @@ class DetectorPostProcessorTest {
         blocks[0].id shouldBe 1
         blocks[0].isVertical shouldBe true
         blocks[0].isSfx shouldBe false
+        blocks[0].isFreeText shouldBe false
         blocks[0].confidence shouldBe 0.91f
 
         // Left horizontal SFX comes second
         blocks[1].id shouldBe 2
         blocks[1].isVertical shouldBe false
         blocks[1].isSfx shouldBe true
+        blocks[1].isFreeText shouldBe true
     }
 }

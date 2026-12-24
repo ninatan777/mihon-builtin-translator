@@ -15,6 +15,8 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -33,6 +35,7 @@ import mihon.feature.translation.domain.model.TranslationBatchResult
 import mihon.feature.translation.domain.model.TranslationCacheAutoCleanPolicy
 import mihon.feature.translation.domain.model.TranslationContext
 import mihon.feature.translation.domain.model.TranslationStatus
+import okio.ByteString.Companion.toByteString
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tachiyomi.core.common.preference.InMemoryPreferenceStore
@@ -735,5 +738,112 @@ class TranslationCoordinatorTest {
             }
             allIllustrationsChapter[7].translationStateFlow.value shouldBe TranslationStatus.Idle
             allIllustrationsChapter[8].translationStateFlow.value shouldBe TranslationStatus.Idle
+        }
+
+    @Test
+    fun `keeps currentIndex minus 1 alive in grace window and saves meta under NonCancellable on cancellation`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+            val fakeBitmap = mockk<Bitmap>(relaxed = true) {
+                every { width } returns 800
+                every { height } returns 1200
+            }
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+            val block = TextBlock(
+                id = 1,
+                left = 20f,
+                top = 20f,
+                right = 100f,
+                bottom = 200f,
+                isVertical = true,
+                originalText = "大切な台詞",
+            )
+            coEvery { detector.detect(any()) } returns listOf(block)
+            coEvery { ocr.recognize(any(), any(), any()) } returns listOf(block)
+            coEvery { typesetter.render(any(), any(), any(), any()) } returns fakeBitmap
+
+            val page0Gate = CompletableDeferred<TranslationBatchResult>()
+            var cancelRightAsSuccessReturns = false
+            coEvery { translator.translatePage(any(), any()) } coAnswers {
+                val ctx = secondArg<TranslationContext>()
+                if (ctx.mangaTitle == "GraceTest" && !page0Gate.isCompleted) {
+                    page0Gate.await()
+                } else if (cancelRightAsSuccessReturns) {
+                    // Simulate coroutine cancellation landing at the exact moment cloud HTTP 200 returns Success
+                    currentCoroutineContext().job.cancel()
+                    TranslationBatchResult.Success(
+                        translations = mapOf(1 to "取消瞬间的珍贵译文"),
+                        engineUsed = "deepseek-chat",
+                        promptTokens = 88L,
+                        completionTokens = 22L,
+                    )
+                } else {
+                    TranslationBatchResult.Success(
+                        translations = mapOf(1 to "重要台词"),
+                        engineUsed = "deepseek-chat",
+                    )
+                }
+            }
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(0)
+            }
+            val cache = makeCache()
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = cache,
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = { fakeBitmap },
+                encodeBitmap = { "rendered".encodeToByteArray() },
+            )
+
+            // 1) Start Page 0 in-flight, then turn forward 1 page to Page 1 -> Page 0 (currentIndex - 1) stays alive!
+            val pages = makeChapterPages(chapterId = 404L, count = 4)
+            coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 77L, mangaTitle = "GraceTest")
+            runCurrent()
+            pages[0].translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Translating>()
+
+            coordinator.onPageSelected(pages, currentIndex = 1, mangaId = 77L, mangaTitle = "GraceTest")
+            runCurrent()
+            // Page 0 was NOT cancelled because currentIndex - 1 is inside the 1-page grace window
+            pages[0].translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Translating>()
+
+            page0Gate.complete(
+                TranslationBatchResult.Success(
+                    translations = mapOf(1 to "第零页译文"),
+                    engineUsed = "deepseek-chat",
+                ),
+            )
+            advanceUntilIdle()
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+
+            // 2) If cancellation lands right as translatePage returns Success, meta is STILL saved under NonCancellable
+            cancelRightAsSuccessReturns = true
+            val page3OriginalBytes = "original-image-page-3".encodeToByteArray()
+            val page3Hash = page3OriginalBytes.toByteString().sha256().hex()
+            val configFp = preferences.configFingerprint(mangaTitle = "CancelSave", mangaId = 77L)
+
+            coordinator.onPageSelected(pages, currentIndex = 3, mangaId = 77L, mangaTitle = "CancelSave")
+            advanceUntilIdle()
+
+            // UI job exited cleanly via cancellation without installing rendered image, YET meta cache is persisted!
+            pages[3].translationStateFlow.value shouldBe TranslationStatus.Idle
+            val savedMeta = cache.getMeta(imageHash = page3Hash, configFingerprint = configFp, mangaId = 77L)
+            savedMeta shouldNotBe null
+            savedMeta!!.blocks.single().translatedText shouldBe "取消瞬间的珍贵译文"
+            preferences.getStats().promptTokens shouldBe 88L
+            preferences.getStats().completionTokens shouldBe 22L
         }
 }

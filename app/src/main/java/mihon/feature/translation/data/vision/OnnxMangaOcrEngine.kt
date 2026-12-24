@@ -374,7 +374,7 @@ class OnnxMangaOcrEngine(
             val rejected = MangaOcrPostProcessor.isLikelyHallucination(
                 text = decoded,
                 avgTokenProb = avgProb,
-                isFreeText = block.isSfx,
+                isFreeText = block.isFreeText || block.isSfx,
                 boxWidth = block.width,
                 boxHeight = block.height,
                 detScore = block.confidence,

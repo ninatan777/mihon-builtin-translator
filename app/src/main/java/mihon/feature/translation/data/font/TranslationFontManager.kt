@@ -20,10 +20,14 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Imports, validates, and caches custom `.ttf` / `.otf` / `.ttc` comic typesetting fonts under
@@ -239,6 +243,170 @@ class TranslationFontManager internal constructor(
         private const val BUFFER_SIZE = 32 * 1024
         private const val MIN_FONT_FILE_BYTES = 64L
         const val MAX_FONT_FILE_BYTES = 160L * 1024L * 1024L
+        const val DEFAULT_VARIABLE_FONT_WEIGHT = 500f
+
+        private const val TAG_TTCF = 0x74746366L
+        private const val TAG_OTTO = 0x4F54544FL
+        private const val TAG_TRUE = 0x74727565L
+        private const val TAG_TYP1 = 0x74797031L
+        private const val TAG_SFNT_TRUETYPE = 0x00010000L
+        private const val TAG_FVAR = 0x66766172L
+        private const val TAG_WGHT = 0x77676874L
+        private const val FIXED_16_16_SCALE = 65536f
+
+        data class WeightAxisRange(
+            val minValue: Float,
+            val defaultValue: Float,
+            val maxValue: Float,
+        ) {
+            fun clampWeight(preferredWeight: Float = DEFAULT_VARIABLE_FONT_WEIGHT): Float {
+                return preferredWeight.coerceIn(minValue, maxValue)
+            }
+        }
+
+        private interface BinarySliceReader {
+            val length: Long
+            fun readUInt16(offset: Long): Int
+            fun readInt32(offset: Long): Int
+            fun readUInt32(offset: Long): Long = readInt32(offset).toLong() and 0xFFFFFFFFL
+        }
+
+        private class ByteArraySliceReader(private val bytes: ByteArray) : BinarySliceReader {
+            override val length: Long
+                get() = bytes.size.toLong()
+
+            override fun readUInt16(offset: Long): Int {
+                val pos = offset.toInt()
+                return ((bytes[pos].toInt() and 0xFF) shl 8) or
+                    (bytes[pos + 1].toInt() and 0xFF)
+            }
+
+            override fun readInt32(offset: Long): Int {
+                val pos = offset.toInt()
+                return ((bytes[pos].toInt() and 0xFF) shl 24) or
+                    ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
+                    ((bytes[pos + 2].toInt() and 0xFF) shl 8) or
+                    (bytes[pos + 3].toInt() and 0xFF)
+            }
+        }
+
+        private class RandomAccessFileSliceReader(private val raf: RandomAccessFile) : BinarySliceReader {
+            override val length: Long = raf.length()
+
+            override fun readUInt16(offset: Long): Int {
+                raf.seek(offset)
+                return raf.readUnsignedShort()
+            }
+
+            override fun readInt32(offset: Long): Int {
+                raf.seek(offset)
+                return raf.readInt()
+            }
+        }
+
+        internal fun parseVariableWeightAxis(bytes: ByteArray): WeightAxisRange? {
+            return try {
+                parseVariableWeightAxis(ByteArraySliceReader(bytes))
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun parseVariableWeightAxis(file: File): WeightAxisRange? {
+            if (!file.isFile || file.length() < 16L) return null
+            return try {
+                RandomAccessFile(file, "r").use { raf ->
+                    parseVariableWeightAxis(RandomAccessFileSliceReader(raf))
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun parseVariableWeightAxis(reader: BinarySliceReader): WeightAxisRange? {
+            val totalLen = reader.length
+            if (totalLen < 16L) return null
+
+            val rootTag = reader.readUInt32(0L)
+            val sfntOffset = when (rootTag) {
+                TAG_TTCF -> {
+                    if (totalLen < 16L) return null
+                    val numFonts = reader.readUInt32(8L)
+                    if (numFonts < 1L) return null
+                    val firstOffset = reader.readUInt32(12L)
+                    if (firstOffset < 16L || firstOffset + 12L > totalLen) return null
+                    firstOffset
+                }
+                TAG_SFNT_TRUETYPE, TAG_OTTO, TAG_TRUE, TAG_TYP1 -> 0L
+                else -> return null
+            }
+
+            val numTables = reader.readUInt16(sfntOffset + 4L)
+            if (numTables !in 1..256) return null
+            val dirEnd = sfntOffset + 12L + numTables.toLong() * 16L
+            if (dirEnd > totalLen) return null
+
+            var fvarOffset = -1L
+            var fvarLength = 0L
+            for (i in 0 until numTables) {
+                val recOffset = sfntOffset + 12L + i.toLong() * 16L
+                if (reader.readUInt32(recOffset) == TAG_FVAR) {
+                    fvarOffset = reader.readUInt32(recOffset + 8L)
+                    fvarLength = reader.readUInt32(recOffset + 12L)
+                    break
+                }
+            }
+            if (fvarOffset < 0L || fvarLength < 16L || fvarOffset + fvarLength > totalLen) {
+                return null
+            }
+
+            val majorVersion = reader.readUInt16(fvarOffset)
+            if (majorVersion != 1) return null
+            val axesArrayOffset = reader.readUInt16(fvarOffset + 4L)
+            val axisCount = reader.readUInt16(fvarOffset + 8L)
+            val axisSize = reader.readUInt16(fvarOffset + 10L)
+            if (axesArrayOffset < 16 || axisCount !in 1..64 || axisSize < 20) return null
+
+            val axesEnd = fvarOffset + axesArrayOffset.toLong() + axisCount.toLong() * axisSize.toLong()
+            if (axesEnd > fvarOffset + fvarLength || axesEnd > totalLen) return null
+
+            for (i in 0 until axisCount) {
+                val axisOffset = fvarOffset + axesArrayOffset.toLong() + i.toLong() * axisSize.toLong()
+                if (reader.readUInt32(axisOffset) == TAG_WGHT) {
+                    val minVal = reader.readInt32(axisOffset + 4L) / FIXED_16_16_SCALE
+                    val defVal = reader.readInt32(axisOffset + 8L) / FIXED_16_16_SCALE
+                    val maxVal = reader.readInt32(axisOffset + 12L) / FIXED_16_16_SCALE
+                    if (
+                        minVal.isFinite() &&
+                        maxVal.isFinite() &&
+                        minVal >= 1f &&
+                        maxVal <= 2000f &&
+                        minVal <= maxVal
+                    ) {
+                        return WeightAxisRange(
+                            minValue = minVal,
+                            defaultValue = defVal.coerceIn(minVal, maxVal),
+                            maxValue = maxVal,
+                        )
+                    }
+                }
+            }
+            return null
+        }
+
+        internal fun formatWeightVariationSetting(
+            axisRange: WeightAxisRange,
+            preferredWeight: Float = DEFAULT_VARIABLE_FONT_WEIGHT,
+        ): String {
+            val clamped = axisRange.clampWeight(preferredWeight)
+            val roundedInt = clamped.roundToInt()
+            val literal = if (abs(clamped - roundedInt.toFloat()) < 0.01f) {
+                roundedInt.toString()
+            } else {
+                String.format(Locale.US, "%.2f", clamped)
+            }
+            return "'wght' $literal"
+        }
 
         internal fun hasSupportedFontHeader(file: File): Boolean {
             if (!file.isFile || file.length() < 4L) return false
@@ -306,6 +474,19 @@ class TranslationFontManager internal constructor(
         }
 
         private fun loadAndroidTypeface(file: File): Typeface? {
+            val weightAxis = parseVariableWeightAxis(file)
+            if (weightAxis != null) {
+                val variationSetting = formatWeightVariationSetting(weightAxis)
+                val variableTypeface = try {
+                    Typeface.Builder(file)
+                        .setFontVariationSettings(variationSetting)
+                        .build()
+                        ?.takeIf { it !== Typeface.DEFAULT }
+                } catch (_: Throwable) {
+                    null
+                }
+                if (variableTypeface != null) return variableTypeface
+            }
             val fromBuilder = try {
                 Typeface.Builder(file).build()?.takeIf { it !== Typeface.DEFAULT }
             } catch (_: Throwable) {

@@ -5,9 +5,12 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import mihon.feature.translation.data.TranslationPreferences
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.domain.model.TextBlock
 import mihon.feature.translation.domain.model.TranslationBatchResult
 import mihon.feature.translation.domain.model.TranslationContext
@@ -24,7 +27,9 @@ import okio.Buffer
 import org.junit.jupiter.api.Test
 import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import java.net.SocketTimeoutException
+import java.time.ZoneOffset
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class OpenAiCompatibleTranslatorTest {
 
     private val json = Json {
@@ -381,33 +386,59 @@ class OpenAiCompatibleTranslatorTest {
     @Test
     fun `disables thinking chain on DeepSeek non-reasoner models and omits field elsewhere`() =
         runTest {
-            suspend fun captureRequestJson(baseUrl: String, model: String): String {
+            suspend fun captureRequestAndLog(baseUrl: String, model: String): Pair<String, String> {
                 var bodyText = ""
-                val prefs = createPreferences(baseUrl = baseUrl, model = model)
-                val translator = translatorWithInterceptor(prefs) { req ->
-                    val buf = Buffer()
-                    req.body?.writeTo(buf)
-                    bodyText = buf.readUtf8()
-                    jsonResponse(
-                        req,
-                        200,
-                        """{"model":"$model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"你好\"}]}"}}]}""",
-                    )
+                val prefs = createPreferences(baseUrl = baseUrl, model = model).apply {
+                    debugLogEnabled.set(true)
                 }
+                val logger = TranslationDebugLogger(
+                    preferences = prefs,
+                    parentScope = backgroundScope,
+                    isDebugBuild = true,
+                    ioDispatcher = StandardTestDispatcher(testScheduler),
+                    appendLineToFile = { _, _ -> },
+                    locationInfoProvider = {
+                        TranslationDebugLogger.LogLocationInfo(isCustom = false, path = "mem")
+                    },
+                    nowEpochMs = { 1_700_000_000_000L },
+                    zoneId = ZoneOffset.UTC,
+                )
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(
+                        Interceptor { chain ->
+                            val req = chain.request()
+                            val buf = Buffer()
+                            req.body?.writeTo(buf)
+                            bodyText = buf.readUtf8()
+                            jsonResponse(
+                                req,
+                                200,
+                                """{"model":"$model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"你好\"}]}"}}]}""",
+                            )
+                        },
+                    )
+                    .build()
+                val translator = OpenAiCompatibleTranslator(client, json, prefs, logger)
                 val _ = translator.translatePage(sampleBlocks().take(1), TranslationContext())
-                return bodyText
+                return bodyText to logger.formatAllEntries()
             }
 
-            // 1) api.deepseek.com + deepseek-flash -> includes "thinking":{"type":"disabled"}
-            val flashBody = captureRequestJson("https://api.deepseek.com/v1", "deepseek-flash")
+            // 1) api.deepseek.com + deepseek-flash -> includes "thinking":{"type":"disabled"} & logs thinking=disabled
+            val (flashBody, flashLogs) = captureRequestAndLog("https://api.deepseek.com/v1", "deepseek-flash")
             flashBody shouldContain """"thinking":{"type":"disabled"}"""
+            flashLogs shouldContain "thinking=disabled"
 
-            // 2) api.deepseek.com + deepseek-reasoner -> omits "thinking"
-            val reasonerBody = captureRequestJson("https://api.deepseek.com/v1", "deepseek-reasoner")
+            // 2) api.deepseek.com + deepseek-reasoner -> omits "thinking" & logs thinking=default
+            val (reasonerBody, reasonerLogs) = captureRequestAndLog("https://api.deepseek.com/v1", "deepseek-reasoner")
             reasonerBody shouldNotContain """"thinking""""
+            reasonerLogs shouldContain "thinking=default"
 
-            // 3) Non-DeepSeek OpenAI-compatible gateway -> omits "thinking" so strict schemas never reject
-            val otherGatewayBody = captureRequestJson("https://openrouter.ai/api/v1", "deepseek-flash")
+            // 3) Non-DeepSeek OpenAI-compatible gateway -> omits "thinking" & logs thinking=default
+            val (otherGatewayBody, otherLogs) = captureRequestAndLog(
+                "https://openrouter.ai/api/v1",
+                "deepseek-flash",
+            )
             otherGatewayBody shouldNotContain """"thinking""""
+            otherLogs shouldContain "thinking=default"
         }
 }

@@ -263,6 +263,7 @@ internal object DetectorPostProcessor {
         val unsortedBlocks = nmsKept.mapIndexed { idx, det ->
             val width = det.width
             val height = det.height
+            val isFreeText = det.classId == CLASS_TEXT_FREE
             TextBlock(
                 id = idx + 1,
                 left = det.left,
@@ -272,7 +273,8 @@ internal object DetectorPostProcessor {
                 isVertical = height > width * TypesetterLayout.VERTICAL_ASPECT_THRESHOLD,
                 originalText = "",
                 confidence = det.score,
-                isSfx = det.classId == CLASS_TEXT_FREE,
+                isSfx = isFreeText,
+                isFreeText = isFreeText,
             )
         }
 
