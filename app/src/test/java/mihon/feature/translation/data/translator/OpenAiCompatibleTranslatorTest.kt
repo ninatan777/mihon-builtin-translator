@@ -295,4 +295,85 @@ class OpenAiCompatibleTranslatorTest {
         merged.addedCount shouldBe 1
         merged.mergedRaw shouldBe "# Existing terms\n天草先輩=天草前辈\n桜ヶ丘高校=樱丘高中"
     }
+
+    @Test
+    fun `buildModelsEndpoint resolves v1 trailing slash chat-completions bare host and rejects invalid URLs`() {
+        OpenAiCompatibleTranslator.buildModelsEndpoint("https://api.deepseek.com/v1") shouldBe
+            "https://api.deepseek.com/v1/models"
+        OpenAiCompatibleTranslator.buildModelsEndpoint("https://api.deepseek.com/v1/") shouldBe
+            "https://api.deepseek.com/v1/models"
+        OpenAiCompatibleTranslator.buildModelsEndpoint("https://api.deepseek.com/v1/chat/completions") shouldBe
+            "https://api.deepseek.com/v1/models"
+        OpenAiCompatibleTranslator.buildModelsEndpoint("https://api.deepseek.com/chat/completions/") shouldBe
+            "https://api.deepseek.com/models"
+        OpenAiCompatibleTranslator.buildModelsEndpoint("https://api.deepseek.com") shouldBe
+            "https://api.deepseek.com/models"
+        OpenAiCompatibleTranslator.buildModelsEndpoint("https://openrouter.ai/api/v1/models") shouldBe
+            "https://openrouter.ai/api/v1/models"
+
+        OpenAiCompatibleTranslator.buildModelsEndpoint("") shouldBe null
+        OpenAiCompatibleTranslator.buildModelsEndpoint("not-a-url") shouldBe null
+        OpenAiCompatibleTranslator.buildModelsEndpoint("ftp://example.com/v1") shouldBe null
+    }
+
+    @Test
+    fun `fetchAvailableModels parses deduplicates and sorts upstream models and handles auth or 404 errors`() =
+        runTest {
+            var capturedMethod = ""
+            var capturedUrl = ""
+            var capturedAuth: String? = null
+
+            val okTranslator = translatorWithInterceptor { request ->
+                capturedMethod = request.method
+                capturedUrl = request.url.toString()
+                capturedAuth = request.header("Authorization")
+                val body = """
+                    {
+                      "object": "list",
+                      "data": [
+                        {"id": "gpt-4o-mini", "object": "model"},
+                        {"id": "deepseek-reasoner", "object": "model"},
+                        {"id": "deepseek-chat", "object": "model"},
+                        {"id": "deepseek-chat", "object": "model"},
+                        {"id": "   ", "object": "model"}
+                      ]
+                    }
+                """.trimIndent()
+                jsonResponse(request, 200, body)
+            }
+
+            val modelsResult = okTranslator.fetchAvailableModels()
+            modelsResult.isSuccess shouldBe true
+            modelsResult.getOrThrow() shouldBe listOf("deepseek-chat", "deepseek-reasoner", "gpt-4o-mini")
+            capturedMethod shouldBe "GET"
+            capturedUrl shouldBe "https://api.deepseek.com/v1/models"
+            capturedAuth shouldBe "Bearer sk-test-123456"
+
+            // Blank API key receiving 401 marks isMissingApiKey = true
+            val missingKeyTranslator = translatorWithInterceptor(createPreferences(apiKey = "")) { request ->
+                jsonResponse(request, 401, """{"error":{"message":"Unauthorized"}}""")
+            }
+            val missingKeyErr = missingKeyTranslator.fetchAvailableModels()
+                .exceptionOrNull()
+                .shouldBeInstanceOf<TranslationFailure.AuthError>()
+            missingKeyErr.isMissingApiKey shouldBe true
+
+            // Configured API key receiving 403 marks isMissingApiKey = false
+            val badKeyTranslator = translatorWithInterceptor { request ->
+                jsonResponse(request, 403, """{"error":{"message":"Forbidden"}}""")
+            }
+            val badKeyErr = badKeyTranslator.fetchAvailableModels()
+                .exceptionOrNull()
+                .shouldBeInstanceOf<TranslationFailure.AuthError>()
+            badKeyErr.isMissingApiKey shouldBe false
+
+            // 404 unsupported /models endpoint returns Unknown(statusCode = 404)
+            val notFoundTranslator = translatorWithInterceptor { request ->
+                jsonResponse(request, 404, """{"error":{"message":"Not Found"}}""")
+            }
+            val notFoundErr = notFoundTranslator.fetchAvailableModels()
+                .exceptionOrNull()
+                .shouldBeInstanceOf<TranslationFailure.Unknown>()
+            notFoundErr.statusCode shouldBe 404
+        }
 }

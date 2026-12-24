@@ -22,6 +22,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +93,7 @@ import mihon.feature.translation.domain.model.TranslationEngineMode
 import mihon.feature.translation.domain.model.TranslationStats
 import mihon.feature.translation.domain.model.TranslationStyle
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.roundedfilled.Visibility
 import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -349,12 +351,14 @@ data object SettingsTranslationScreen : SearchableSettings {
         val scope = rememberCoroutineScope()
 
         val apiKey by translationPreferences.cloudApiKey.collectAsState()
+        val cloudModel by translationPreferences.cloudModel.collectAsState()
         val glossaryRaw by translationPreferences.glossaryRaw.collectAsState()
         val parsedGlossaryCount = remember(glossaryRaw) {
             translationPreferences.parseGlossary(glossaryRaw).size
         }
 
         var showApiKeyDialog by remember { mutableStateOf(false) }
+        var showModelPickerDialog by remember { mutableStateOf(false) }
         var showGlossaryDialog by remember { mutableStateOf(false) }
         var connectionTestState by remember { mutableStateOf<ConnectionTestState>(ConnectionTestState.Idle) }
 
@@ -366,6 +370,19 @@ data object SettingsTranslationScreen : SearchableSettings {
                     showApiKeyDialog = false
                 },
                 onDismissRequest = { showApiKeyDialog = false },
+            )
+        }
+
+        if (showModelPickerDialog) {
+            CloudModelPickerDialog(
+                initialModel = cloudModel.trim().ifEmpty { TranslationPreferences.DEFAULT_CLOUD_MODEL },
+                cloudTranslator = cloudTranslator,
+                onConfirm = { selectedModel ->
+                    val cleaned = selectedModel.trim().ifEmpty { TranslationPreferences.DEFAULT_CLOUD_MODEL }
+                    translationPreferences.cloudModel.set(cleaned)
+                    showModelPickerDialog = false
+                },
+                onDismissRequest = { showModelPickerDialog = false },
             )
         }
 
@@ -426,9 +443,10 @@ data object SettingsTranslationScreen : SearchableSettings {
                     subtitle = apiKeySubtitle,
                     onClick = { showApiKeyDialog = true },
                 ),
-                Preference.PreferenceItem.EditTextPreference(
-                    preference = translationPreferences.cloudModel,
+                Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.pref_translation_cloud_model),
+                    subtitle = cloudModel.trim().ifEmpty { TranslationPreferences.DEFAULT_CLOUD_MODEL },
+                    onClick = { showModelPickerDialog = true },
                 ),
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.pref_translation_glossary),
@@ -787,6 +805,175 @@ private fun ApiKeyEditDialog(
         },
         confirmButton = {
             TextButton(onClick = { onConfirm(textFieldState.text.toString()) }) {
+                Text(stringResource(MR.strings.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(stringResource(MR.strings.action_cancel))
+            }
+        },
+    )
+}
+
+private sealed interface UpstreamModelsLoadState {
+    data object Loading : UpstreamModelsLoadState
+    data class Loaded(val models: List<String>) : UpstreamModelsLoadState
+    data class Error(val error: Throwable) : UpstreamModelsLoadState
+}
+
+@Composable
+private fun CloudModelPickerDialog(
+    initialModel: String,
+    cloudTranslator: OpenAiCompatibleTranslator,
+    onConfirm: (String) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    val manualFieldState = rememberTextFieldState(initialModel)
+    val filterFieldState = rememberTextFieldState("")
+    var refreshNonce by remember { mutableIntStateOf(0) }
+    var loadState by remember { mutableStateOf<UpstreamModelsLoadState>(UpstreamModelsLoadState.Loading) }
+
+    LaunchedEffect(refreshNonce) {
+        loadState = UpstreamModelsLoadState.Loading
+        val result = cloudTranslator.fetchAvailableModels()
+        loadState = result.fold(
+            onSuccess = { UpstreamModelsLoadState.Loaded(it) },
+            onFailure = { UpstreamModelsLoadState.Error(it) },
+        )
+    }
+
+    val currentInput = manualFieldState.text.toString().trim()
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = { Text(stringResource(MR.strings.pref_translation_cloud_model)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    state = manualFieldState,
+                    label = { Text(stringResource(MR.strings.pref_translation_cloud_model_manual_label)) },
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val statusText = when (val current = loadState) {
+                        UpstreamModelsLoadState.Loading ->
+                            stringResource(MR.strings.pref_translation_cloud_model_fetching)
+                        is UpstreamModelsLoadState.Loaded -> if (current.models.isEmpty()) {
+                            stringResource(MR.strings.pref_translation_cloud_model_empty)
+                        } else {
+                            stringResource(
+                                MR.strings.pref_translation_cloud_model_found_count,
+                                current.models.size,
+                            )
+                        }
+                        is UpstreamModelsLoadState.Error ->
+                            stringResource(
+                                MR.strings.pref_translation_cloud_model_fetch_failed,
+                                formatTranslationFailure(current.error),
+                            )
+                    }
+                    val statusColor = if (loadState is UpstreamModelsLoadState.Error) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = statusColor,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (loadState is UpstreamModelsLoadState.Loading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        IconButton(
+                            onClick = { refreshNonce++ },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = MaterialSymbols.Rounded.Refresh,
+                                contentDescription = stringResource(
+                                    MR.strings.pref_translation_cloud_model_refresh,
+                                ),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+
+                val loadedModels = (loadState as? UpstreamModelsLoadState.Loaded)?.models.orEmpty()
+                if (loadedModels.isNotEmpty()) {
+                    if (loadedModels.size > 4) {
+                        OutlinedTextField(
+                            state = filterFieldState,
+                            placeholder = {
+                                Text(stringResource(MR.strings.pref_translation_cloud_model_filter_hint))
+                            },
+                            lineLimits = TextFieldLineLimits.SingleLine,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    val query = filterFieldState.text.toString().trim()
+                    val filteredModels = remember(loadedModels, query) {
+                        if (query.isEmpty()) {
+                            loadedModels
+                        } else {
+                            loadedModels.filter { it.contains(query, ignoreCase = true) }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp),
+                    ) {
+                        items(
+                            items = filteredModels,
+                            key = { it },
+                        ) { modelId ->
+                            val selected = currentInput == modelId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        manualFieldState.setTextAndPlaceCursorAtEnd(modelId)
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = {
+                                        manualFieldState.setTextAndPlaceCursorAtEnd(modelId)
+                                    },
+                                )
+                                Text(
+                                    text = modelId,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(start = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(manualFieldState.text.toString()) }) {
                 Text(stringResource(MR.strings.action_save))
             }
         },

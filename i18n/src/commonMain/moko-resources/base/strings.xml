@@ -1298,4 +1298,17 @@
     <string name="translation_pretranslate_preparing">Loading chapter pages…</string>
     <string name="translation_pretranslate_notification_progress">%1$s • Page %2$d/%3$d (Chapter %4$d/%5$d)</string>
     <string name="pref_translation_pretranslate_stats_summary">Translated %1$d • Cached %2$d • Skipped %3$d</string>
+    <string name="pref_translation_cloud_model_manual_label">Model ID (select below or type manually)</string>
+    <string name="pref_translation_cloud_model_fetching">Fetching available models from endpoint…</string>
+    <string name="pref_translation_cloud_model_found_count">Found %1$d available models</string>
+    <string name="pref_translation_cloud_model_empty">Endpoint returned no models; enter model ID manually</string>
+    <string name="pref_translation_cloud_model_fetch_failed">Could not fetch model list (%1$s); you can still type any model ID above</string>
+    <string name="pref_translation_cloud_model_refresh">Refresh model list</string>
+    <string name="pref_translation_cloud_model_filter_hint">Filter models…</string>
+    <string name="reader_translation_quick_show_original">Original</string>
+    <string name="reader_translation_quick_show_translated">Translated</string>
+    <string name="reader_translation_quick_glossary">Glossary</string>
+    <string name="reader_translation_quick_retranslate">Retranslate</string>
+    <string name="reader_translation_quick_whitelist">Protect</string>
+    <string name="reader_translation_quick_whitelisted">Protected</string>
 </resources>

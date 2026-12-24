@@ -1101,4 +1101,17 @@
     <string name="translation_pretranslate_preparing">正在加载章节页面…</string>
     <string name="translation_pretranslate_notification_progress">%1$s • 第 %2$d/%3$d 页（第 %4$d/%5$d 话）</string>
     <string name="pref_translation_pretranslate_stats_summary">已汉化 %1$d 页 • 命中缓存 %2$d 页 • 跳过异常 %3$d 页</string>
+    <string name="pref_translation_cloud_model_manual_label">模型名称（可从下方选择或手动输入）</string>
+    <string name="pref_translation_cloud_model_fetching">正在从接口获取可用模型列表…</string>
+    <string name="pref_translation_cloud_model_found_count">已获取 %1$d 个可用模型</string>
+    <string name="pref_translation_cloud_model_empty">接口未返回模型列表，可直接在上方手动输入</string>
+    <string name="pref_translation_cloud_model_fetch_failed">未能自动获取模型列表（%1$s），仍可在上方直接手动输入</string>
+    <string name="pref_translation_cloud_model_refresh">刷新模型列表</string>
+    <string name="pref_translation_cloud_model_filter_hint">搜索/筛选模型…</string>
+    <string name="reader_translation_quick_show_original">看原图</string>
+    <string name="reader_translation_quick_show_translated">看译图</string>
+    <string name="reader_translation_quick_glossary">本书术语</string>
+    <string name="reader_translation_quick_retranslate">重译</string>
+    <string name="reader_translation_quick_whitelist">白名单</string>
+    <string name="reader_translation_quick_whitelisted">已护存</string>
 </resources>

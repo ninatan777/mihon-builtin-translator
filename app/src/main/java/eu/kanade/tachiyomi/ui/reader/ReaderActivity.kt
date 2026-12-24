@@ -391,7 +391,7 @@ class ReaderActivity : BaseActivity() {
                                     .windowInsetsPadding(WindowInsets.navigationBars)
                                     .padding(
                                         start = 10.dp,
-                                        bottom = if (state.menuVisible) 124.dp else 28.dp,
+                                        bottom = if (state.menuVisible) 172.dp else 28.dp,
                                     ),
                             )
                         }
@@ -874,6 +874,23 @@ class ReaderActivity : BaseActivity() {
                 menuToggleToast?.cancel()
                 menuToggleToast = toast(
                     if (enabled) MR.strings.translation_enabled_toast else MR.strings.translation_disabled_toast,
+                )
+            },
+            showingOriginalPage = state.currentPageShowingOriginal,
+            hasTranslatedPageImage = state.currentPageHasTranslation,
+            isTranslationCacheProtected = state.isMangaCacheProtected,
+            onToggleShowOriginalPage = viewModel::toggleShowOriginalForCurrentPage,
+            onOpenMangaGlossary = viewModel::openMangaGlossaryDialog,
+            onRetranslateCurrentPage = { viewModel.retranslateCurrentPage() },
+            onToggleTranslationCacheProtection = {
+                val protected = viewModel.toggleMangaCacheProtection()
+                menuToggleToast?.cancel()
+                menuToggleToast = toast(
+                    if (protected) {
+                        MR.strings.translation_cache_protected_toast
+                    } else {
+                        MR.strings.translation_cache_unprotected_toast
+                    },
                 )
             },
             onClickSettings = viewModel::openSettingsDialog,

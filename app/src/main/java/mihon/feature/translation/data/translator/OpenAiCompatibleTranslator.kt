@@ -2,6 +2,7 @@ package mihon.feature.translation.data.translator
 
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.SingleIn
+import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.jsonMime
@@ -203,6 +204,128 @@ class OpenAiCompatibleTranslator(
             }
             is TranslationBatchResult.Failure -> Result.failure(result.error)
         }
+    }
+
+    /**
+     * Fetches the available model IDs from `{baseUrl}/models` for the Settings model picker.
+     */
+    suspend fun fetchAvailableModels(
+        baseUrlOverride: String? = null,
+        apiKeyOverride: String? = null,
+    ): Result<List<String>> {
+        val rawBaseUrl = baseUrlOverride ?: preferences.cloudBaseUrl.get()
+        val endpointUrl = buildModelsEndpoint(rawBaseUrl)
+            ?: return Result.failure(
+                TranslationFailure.Unknown(
+                    message = "Invalid cloud API Base URL",
+                    isInvalidBaseUrl = true,
+                ),
+            )
+
+        val apiKey = (apiKeyOverride ?: preferences.cloudApiKey.get()).trim()
+        val headersBuilder = Headers.Builder()
+            .add("Accept", "application/json")
+        if (apiKey.isNotEmpty()) {
+            headersBuilder.add("Authorization", "Bearer $apiKey")
+        }
+
+        val request = GET(
+            url = endpointUrl,
+            headers = headersBuilder.build(),
+            cache = CacheControl.FORCE_NETWORK,
+        )
+        debugLogger?.info(STAGE) { "GET $endpointUrl (hasKey=${apiKey.isNotEmpty()})" }
+        val requestStart = TimeSource.Monotonic.markNow()
+
+        val (statusCode, responseBody) = try {
+            client.newCall(request).await().use { response ->
+                response.code to response.body.string()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+            debugLogger?.warn(STAGE) {
+                "GET $endpointUrl network error after ${elapsedMs}ms: ${e.message}"
+            }
+            return Result.failure(
+                TranslationFailure.NetworkError(
+                    message = e.message?.takeIf { it.isNotBlank() } ?: "Network request failed",
+                    cause = e,
+                ),
+            )
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            return Result.failure(
+                TranslationFailure.Unknown(
+                    message = e.message?.takeIf { it.isNotBlank() } ?: "Failed fetching model list",
+                    cause = e,
+                ),
+            )
+        }
+
+        val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+        if (statusCode !in 200..299) {
+            val failure = if ((statusCode == 401 || statusCode == 403) && apiKey.isEmpty()) {
+                TranslationFailure.AuthError(
+                    message = "Cloud API key is not configured",
+                    isMissingApiKey = true,
+                )
+            } else {
+                classifyHttpError(statusCode, responseBody)
+            }
+            debugLogger?.warn(STAGE) {
+                "GET $endpointUrl HTTP $statusCode in ${elapsedMs}ms -> ${failure.message}"
+            }
+            return Result.failure(failure)
+        }
+
+        return parseModelsListResponse(responseBody).onSuccess { models ->
+            debugLogger?.info(STAGE) {
+                "GET $endpointUrl OK in ${elapsedMs}ms models=${models.size}"
+            }
+        }.onFailure { err ->
+            debugLogger?.warn(STAGE) {
+                "GET $endpointUrl parse error in ${elapsedMs}ms: ${err.message}"
+            }
+        }
+    }
+
+    private fun parseModelsListResponse(responseBody: String): Result<List<String>> {
+        if (responseBody.isBlank()) {
+            return Result.failure(TranslationFailure.ParseError("Empty /models response"))
+        }
+        val root = try {
+            json.parseToJsonElement(responseBody)
+        } catch (e: Exception) {
+            return Result.failure(TranslationFailure.ParseError("Malformed /models JSON", e))
+        }
+
+        val rawList: JsonArray? = when (root) {
+            is JsonObject -> (root["data"] ?: root["models"]) as? JsonArray
+            is JsonArray -> root
+            is JsonPrimitive -> null
+        }
+        if (rawList == null) {
+            return Result.failure(TranslationFailure.ParseError("Missing data array in /models JSON"))
+        }
+
+        val models = rawList
+            .mapNotNull { item ->
+                when (item) {
+                    is JsonObject -> (item["id"] ?: item["name"])
+                        ?.let { it as? JsonPrimitive }
+                        ?.contentOrNull
+                        ?.trim()
+                    is JsonPrimitive -> item.contentOrNull?.trim()
+                    is JsonArray -> null
+                }?.takeIf { it.isNotEmpty() }
+            }
+            .distinct()
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it })
+
+        return Result.success(models)
     }
 
     /**
@@ -810,6 +933,24 @@ class OpenAiCompatibleTranslator(
                 trimmed
             } else {
                 "$trimmed/chat/completions"
+            }
+        }
+
+        internal fun buildModelsEndpoint(baseUrl: String): String? {
+            val trimmed = baseUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return null
+            val parsed = trimmed.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme != "http" && parsed.scheme != "https") return null
+
+            val withoutCompletions = if (trimmed.endsWith("/chat/completions", ignoreCase = true)) {
+                trimmed.dropLast("/chat/completions".length).trimEnd('/')
+            } else {
+                trimmed
+            }
+            return if (withoutCompletions.endsWith("/models", ignoreCase = true)) {
+                withoutCompletions
+            } else {
+                "$withoutCompletions/models"
             }
         }
 

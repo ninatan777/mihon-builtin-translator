@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.reader.components.AutoScrollControls
 import eu.kanade.presentation.reader.components.ChapterNavigator
 import eu.kanade.presentation.reader.components.ChapterNavigatorType
+import eu.kanade.presentation.reader.components.TranslationQuickActionsBar
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import mihon.presentation.core.util.isTabletUi
@@ -87,6 +88,13 @@ fun ReaderAppBars(
     onClickCropBorder: () -> Unit,
     translationEnabled: Boolean,
     onClickTranslation: () -> Unit,
+    showingOriginalPage: Boolean = false,
+    hasTranslatedPageImage: Boolean = false,
+    isTranslationCacheProtected: Boolean = false,
+    onToggleShowOriginalPage: () -> Unit = {},
+    onOpenMangaGlossary: () -> Unit = {},
+    onRetranslateCurrentPage: () -> Unit = {},
+    onToggleTranslationCacheProtection: () -> Unit = {},
     onClickSettings: () -> Unit,
 ) {
     val backgroundColor = MaterialTheme.colorScheme
@@ -208,6 +216,20 @@ fun ReaderAppBars(
                         totalPages = totalPages,
                         onPageIndexChange = onPageIndexChange,
                         onPageIndexChangeFinished = onPageIndexChangeFinished,
+                    )
+                }
+                if (translationEnabled) {
+                    TranslationQuickActionsBar(
+                        showingOriginal = showingOriginalPage,
+                        hasTranslatedImage = hasTranslatedPageImage,
+                        isCacheProtected = isTranslationCacheProtected,
+                        onToggleShowOriginal = onToggleShowOriginalPage,
+                        onOpenMangaGlossary = onOpenMangaGlossary,
+                        onRetranslatePage = onRetranslateCurrentPage,
+                        onToggleCacheProtection = onToggleTranslationCacheProtection,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .windowInsetsPadding(navigatorInsets.only(WindowInsetsSides.Horizontal)),
                     )
                 }
                 ReaderBottomBar(
