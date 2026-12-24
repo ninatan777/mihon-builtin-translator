@@ -119,11 +119,12 @@ class MangaOcrPostProcessorTest {
             isFreeText = false,
         ) shouldBe true
 
-        // Improbable 50-char hallucinated paragraph on a medium-confidence free-text strip
+        // Improbable 50-char hallucinated paragraph on a medium-confidence free-text strip (detScore < 0.80 -> 0.88)
         MangaOcrPostProcessor.isLikelyHallucination(
             text = "あ".repeat(50),
             avgTokenProb = 0.72f,
             isFreeText = true,
+            detScore = 0.75f,
         ) shouldBe true
 
         // Crisp real Japanese unbubbled monologue and dialogue pass cleanly
@@ -248,5 +249,69 @@ class MangaOcrPostProcessorTest {
             isFreeText = true,
             detScore = 0.55f,
         ) shouldBe false
+    }
+
+    @Test
+    fun `calibrated long free-text gate accepts high-det large narration while blocking low-det and tiny strips`() {
+        val narration74Chars = "かつて世界を滅ぼしかけた魔王との決戦から十年が過ぎ去り人々はようやく穏やかな日常を取り戻しつつあったのだ"
+
+        // 1) High-det (0.90 >= 0.85) + large box (220x260 = 57,200 >= 25,000) relaxes threshold to 0.70 -> accepted!
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = narration74Chars,
+            avgTokenProb = 0.74f,
+            isFreeText = true,
+            boxWidth = 220f,
+            boxHeight = 260f,
+            detScore = 0.90f,
+        ) shouldBe false
+
+        // Below 0.70 still rejected even on large high-det box
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = narration74Chars,
+            avgTokenProb = 0.68f,
+            isFreeText = true,
+            boxWidth = 220f,
+            boxHeight = 260f,
+            detScore = 0.90f,
+        ) shouldBe true
+
+        // 2) detScore in 0.80..0.85 (or smaller area < 25,000) uses 0.78 threshold
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = narration74Chars,
+            avgTokenProb = 0.75f,
+            isFreeText = true,
+            boxWidth = 100f,
+            boxHeight = 180f,
+            detScore = 0.88f,
+        ) shouldBe true
+
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = narration74Chars,
+            avgTokenProb = 0.80f,
+            isFreeText = true,
+            boxWidth = 100f,
+            boxHeight = 180f,
+            detScore = 0.82f,
+        ) shouldBe false
+
+        // 3) Low/medium detScore (< 0.80) keeps strict 0.88 threshold so curtain/border gibberish stays blocked
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = narration74Chars,
+            avgTokenProb = 0.85f,
+            isFreeText = true,
+            boxWidth = 240f,
+            boxHeight = 260f,
+            detScore = 0.74f,
+        ) shouldBe true
+
+        // 4) Tiny-box safeguard (area <= 3,200, coreLen > 28, prob < 0.85) remains active
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "あ".repeat(34),
+            avgTokenProb = 0.82f,
+            isFreeText = true,
+            boxWidth = 40f,
+            boxHeight = 60f,
+            detScore = 0.92f,
+        ) shouldBe true
     }
 }

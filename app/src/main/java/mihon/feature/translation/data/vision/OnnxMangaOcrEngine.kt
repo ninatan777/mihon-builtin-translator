@@ -62,6 +62,20 @@ class OnnxMangaOcrEngine(
         }
     }
 
+    private data class PaddedCropRect(
+        val left: Int,
+        val top: Int,
+        val width: Int,
+        val height: Int,
+    )
+
+    private data class RawDecodeResult(
+        val decodedText: String,
+        val avgTokenProb: Float,
+        val tokenCount: Int,
+        val skippedBlankMetrics: MangaOcrPostProcessor.InkContrastMetrics? = null,
+    )
+
     private data class SingleBlockOcrOutcome(
         val rawText: String,
         val acceptedText: String,
@@ -232,10 +246,138 @@ class OnnxMangaOcrEngine(
             avgTokenProb = 0f,
             rejectedAsHallucination = false,
         )
-        val grayPixels224 = cropToGrayscale224(fullBitmap, block) ?: return emptyOutcome
+        val cropRect = computePaddedCropRect(fullBitmap.width, fullBitmap.height, block) ?: return emptyOutcome
+        val grayPixels224 = cropToGrayscale224(fullBitmap, cropRect) ?: return emptyOutcome
+        val firstRaw = decodeGrayscale224(env, bundle, block.id, grayPixels224)
+        if (firstRaw.skippedBlankMetrics != null) {
+            return emptyOutcome.copy(skippedBlankMetrics = firstRaw.skippedBlankMetrics)
+        }
+
+        val isFreeText = block.isFreeText || block.isSfx
+        val firstRejected = MangaOcrPostProcessor.isLikelyHallucination(
+            text = firstRaw.decodedText,
+            avgTokenProb = firstRaw.avgTokenProb,
+            isFreeText = isFreeText,
+            boxWidth = block.width,
+            boxHeight = block.height,
+            detScore = block.confidence,
+        )
+        val firstOutcome = SingleBlockOcrOutcome(
+            rawText = firstRaw.decodedText,
+            acceptedText = if (firstRejected) "" else firstRaw.decodedText,
+            avgTokenProb = firstRaw.avgTokenProb,
+            rejectedAsHallucination = firstRejected,
+        )
+
+        val shouldTrySplit = MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+            cropWidth = cropRect.width,
+            cropHeight = cropRect.height,
+            firstPassRawLength = firstRaw.decodedText.length,
+            firstPassAvgProb = firstRaw.avgTokenProb,
+            firstPassRejectedAsHallucination = firstRejected,
+            detScore = block.confidence,
+        )
+        if (!shouldTrySplit) {
+            return firstOutcome
+        }
+
+        val fullCropGray = extractFullCropGrayscale(fullBitmap, cropRect) ?: return firstOutcome
+        val splitPlan = MangaOcrColumnSplitter.planSplit(
+            grayPixels = fullCropGray,
+            cropW = cropRect.width,
+            cropH = cropRect.height,
+            isVertical = block.isVertical,
+        ) ?: return firstOutcome
+
+        if (splitPlan.slices.size < 2) {
+            return firstOutcome
+        }
+
+        val combinedBuilder = StringBuilder(firstRaw.decodedText.length + 32)
+        var weightedProbSum = 0f
+        var totalTokens = 0
+
+        for (slice in splitPlan.slices) {
+            currentCoroutineContext().ensureActive()
+            val sliceGray224 = MangaOcrColumnSplitter.extractSliceGrayscale224(
+                grayPixels = fullCropGray,
+                cropW = cropRect.width,
+                cropH = cropRect.height,
+                slice = slice,
+                targetSize = INPUT_SIZE,
+            )
+            val sliceResult = decodeGrayscale224(env, bundle, block.id, sliceGray224)
+            if (
+                sliceResult.skippedBlankMetrics == null &&
+                sliceResult.decodedText.isNotBlank() &&
+                sliceResult.tokenCount > 0
+            ) {
+                combinedBuilder.append(sliceResult.decodedText)
+                weightedProbSum += sliceResult.avgTokenProb * sliceResult.tokenCount.toFloat()
+                totalTokens += sliceResult.tokenCount
+            }
+        }
+
+        if (totalTokens == 0) {
+            return firstOutcome
+        }
+
+        val splitText = MangaOcrPostProcessor.normalizeJapaneseText(combinedBuilder.toString())
+        val splitProb = (weightedProbSum / totalTokens.toFloat()).coerceIn(0f, 1f)
+        val splitRejected = MangaOcrPostProcessor.isLikelyHallucination(
+            text = splitText,
+            avgTokenProb = splitProb,
+            isFreeText = isFreeText,
+            boxWidth = block.width,
+            boxHeight = block.height,
+            detScore = block.confidence,
+        )
+
+        val acceptedSplit = MangaOcrColumnSplitter.shouldAcceptSplitResult(
+            firstRawText = firstRaw.decodedText,
+            firstAvgProb = firstRaw.avgTokenProb,
+            firstRejectedAsHallucination = firstRejected,
+            splitText = splitText,
+            splitAvgProb = splitProb,
+            splitRejectedAsHallucination = splitRejected,
+        )
+        if (!acceptedSplit) {
+            return firstOutcome
+        }
+
+        val axisLabel = when (splitPlan.axis) {
+            MangaOcrColumnSplitter.SplitAxis.VERTICAL_COLUMNS_RTL -> "vertical"
+            MangaOcrColumnSplitter.SplitAxis.HORIZONTAL_LINES_TTB -> "horizontal"
+        }
+        val oldProbFmt = String.format(Locale.US, "%.2f", firstRaw.avgTokenProb)
+        val newProbFmt = String.format(Locale.US, "%.2f", splitProb)
+        debugLogger.info(STAGE) {
+            "Split re-OCR block #${block.id} into ${splitPlan.slices.size} $axisLabel slices: " +
+                "ocr $oldProbFmt -> $newProbFmt (len ${firstRaw.decodedText.length} -> ${splitText.length})"
+        }
+
+        return SingleBlockOcrOutcome(
+            rawText = splitText,
+            acceptedText = splitText,
+            avgTokenProb = splitProb,
+            rejectedAsHallucination = false,
+        )
+    }
+
+    private suspend fun decodeGrayscale224(
+        env: OrtEnvironment,
+        bundle: LoadedOcrBundle,
+        blockId: Int,
+        grayPixels224: FloatArray,
+    ): RawDecodeResult {
+        val emptyResult = RawDecodeResult(
+            decodedText = "",
+            avgTokenProb = 0f,
+            tokenCount = 0,
+        )
         val inkMetrics = MangaOcrPostProcessor.analyzeInkContrast(grayPixels224, INPUT_SIZE, INPUT_SIZE)
         if (!inkMetrics.hasSufficientContrast) {
-            return emptyOutcome.copy(skippedBlankMetrics = inkMetrics)
+            return emptyResult.copy(skippedBlankMetrics = inkMetrics)
         }
         val croppedBuffer = grayscale224ToPlanarRgbBuffer(grayPixels224)
         val imageShape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
@@ -258,15 +400,15 @@ class OnnxMangaOcrEngine(
                         it.contains("last_hidden_state", ignoreCase = true)
                     } ?: bundle.encoderSession.outputNames.first()
                     val outTensor = encResult.get(outName).orElse(null) as? OnnxTensor
-                        ?: return emptyOutcome
-                    val buf = outTensor.floatBuffer ?: return emptyOutcome
+                        ?: return emptyResult
+                    val buf = outTensor.floatBuffer ?: return emptyResult
                     val floats = FloatArray(buf.remaining())
                     buf.get(floats)
                     floats to outTensor.info.shape
                 }
             }
 
-            if (hiddenShape.size < 3) return emptyOutcome
+            if (hiddenShape.size < 3) return emptyResult
             val encoderSeqLen = hiddenShape[1].toInt()
             encoderHiddenTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(hiddenArray), hiddenShape)
 
@@ -279,7 +421,7 @@ class OnnxMangaOcrEngine(
                     val ti = info.info as? TensorInfo
                     ti?.type == OnnxJavaType.INT64 || ti?.type == OnnxJavaType.INT32
                 }?.key
-                ?: return emptyOutcome
+                ?: return emptyResult
 
             val encoderHiddenName = decoderInputNames.firstOrNull { it == "encoder_hidden_states" }
                 ?: decoderInputNames.firstOrNull { it.contains("encoder_hidden", ignoreCase = true) }
@@ -287,7 +429,7 @@ class OnnxMangaOcrEngine(
                     val ti = info.info as? TensorInfo
                     name != inputIdsName && ti?.type == OnnxJavaType.FLOAT && ti.shape.size == 3
                 }?.key
-                ?: return emptyOutcome
+                ?: return emptyResult
 
             val encoderMaskName = decoderInputNames.firstOrNull { it == "encoder_attention_mask" }
             if (encoderMaskName != null) {
@@ -344,7 +486,7 @@ class OnnxMangaOcrEngine(
                             it.equals("logits", ignoreCase = true)
                         } ?: bundle.decoderSession.outputNames.first()
                         val logitsTensor = decResult.get(logitsName).orElse(null) as? OnnxTensor
-                            ?: return emptyOutcome
+                            ?: return emptyResult
                         argmaxWithSoftmaxProb(logitsTensor)
                     }
                 } finally {
@@ -364,26 +506,17 @@ class OnnxMangaOcrEngine(
                 probSum += prediction.probability
 
                 if (MangaOcrPostProcessor.shouldStopOnRepetition(generatedOnly)) {
-                    debugLogger.warn(STAGE) { "Stopped repetitive OCR token loop on block #${block.id}" }
+                    debugLogger.warn(STAGE) { "Stopped repetitive OCR token loop on block #$blockId" }
                     break
                 }
             }
 
             val avgProb = if (generatedOnly.isNotEmpty()) probSum / generatedOnly.size.toFloat() else 0f
             val decoded = MangaOcrPostProcessor.decodeTokens(generatedOnly, bundle.vocab)
-            val rejected = MangaOcrPostProcessor.isLikelyHallucination(
-                text = decoded,
+            return RawDecodeResult(
+                decodedText = decoded,
                 avgTokenProb = avgProb,
-                isFreeText = block.isFreeText || block.isSfx,
-                boxWidth = block.width,
-                boxHeight = block.height,
-                detScore = block.confidence,
-            )
-            return SingleBlockOcrOutcome(
-                rawText = decoded,
-                acceptedText = if (rejected) "" else decoded,
-                avgTokenProb = avgProb,
-                rejectedAsHallucination = rejected,
+                tokenCount = generatedOnly.size,
             )
         } finally {
             try {
@@ -397,12 +530,12 @@ class OnnxMangaOcrEngine(
         }
     }
 
-    /**
-     * Crops [block] with +6% padding, resizes to 224x224, and extracts `0..255` grayscale luminance values.
-     */
-    private fun cropToGrayscale224(fullBitmap: Bitmap, block: TextBlock): FloatArray? {
-        val imgW = fullBitmap.width
-        val imgH = fullBitmap.height
+    private fun computePaddedCropRect(
+        imgW: Int,
+        imgH: Int,
+        block: TextBlock,
+    ): PaddedCropRect? {
+        if (imgW <= 1 || imgH <= 1) return null
         val padX = max(2f, block.width * CROP_PAD_RATIO)
         val padY = max(2f, block.height * CROP_PAD_RATIO)
 
@@ -413,11 +546,23 @@ class OnnxMangaOcrEngine(
         val cropW = right - left
         val cropH = bottom - top
         if (cropW <= 1 || cropH <= 1) return null
+        return PaddedCropRect(left = left, top = top, width = cropW, height = cropH)
+    }
 
+    /**
+     * Crops [cropRect], resizes to 224x224, and extracts `0..255` grayscale luminance values.
+     */
+    private fun cropToGrayscale224(fullBitmap: Bitmap, cropRect: PaddedCropRect): FloatArray? {
         var cropped: Bitmap? = null
         var scaled: Bitmap? = null
         try {
-            val sub = Bitmap.createBitmap(fullBitmap, left, top, cropW, cropH)
+            val sub = Bitmap.createBitmap(
+                fullBitmap,
+                cropRect.left,
+                cropRect.top,
+                cropRect.width,
+                cropRect.height,
+            )
             cropped = sub
             val resized = if (sub.width == INPUT_SIZE && sub.height == INPUT_SIZE) {
                 sub
@@ -445,6 +590,34 @@ class OnnxMangaOcrEngine(
             if (cropped != null && cropped !== fullBitmap) {
                 cropped.recycle()
             }
+        }
+    }
+
+    private fun extractFullCropGrayscale(fullBitmap: Bitmap, cropRect: PaddedCropRect): FloatArray? {
+        val area = cropRect.width * cropRect.height
+        if (area <= 0) return null
+        return try {
+            val pixels = IntArray(area)
+            fullBitmap.getPixels(
+                pixels,
+                0,
+                cropRect.width,
+                cropRect.left,
+                cropRect.top,
+                cropRect.width,
+                cropRect.height,
+            )
+            val gray = FloatArray(area)
+            for (i in 0 until area) {
+                val argb = pixels[i]
+                val r = (argb shr 16) and 0xFF
+                val g = (argb shr 8) and 0xFF
+                val b = argb and 0xFF
+                gray[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            }
+            gray
+        } catch (_: Exception) {
+            null
         }
     }
 

@@ -17,12 +17,16 @@ internal object MangaOcrPostProcessor {
     const val MAX_IDENTICAL_REPEAT = 6
 
     const val MIN_BUBBLE_TEXT_OCR_PROB = 0.45f
+    const val VERY_HIGH_DET_FREE_TEXT_SCORE = 0.85f
     const val HIGH_DET_FREE_TEXT_SCORE = 0.80f
     const val MID_DET_FREE_TEXT_SCORE = 0.65f
     const val MIN_HIGH_DET_FREE_TEXT_OCR_PROB = 0.65f
     const val MIN_MID_DET_FREE_TEXT_OCR_PROB = 0.80f
     const val MIN_LOW_DET_FREE_TEXT_OCR_PROB = 0.85f
-    const val HIGH_CONFIDENCE_LONG_FREE_TEXT_PROB = 0.88f
+    const val STRICT_LONG_FREE_TEXT_OCR_PROB = 0.88f
+    const val HIGH_DET_LONG_FREE_TEXT_OCR_PROB = 0.78f
+    const val LARGE_NARRATION_LONG_FREE_TEXT_OCR_PROB = 0.70f
+    const val LARGE_NARRATION_MIN_AREA_PX = 25_000f
     const val MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN = 45
     const val MIN_HALLUCINATION_ASCII_LETTERS = 10
 
@@ -256,16 +260,30 @@ internal object MangaOcrPostProcessor {
             if (asciiLetters >= MIN_HALLUCINATION_ASCII_LETTERS && (hasSlash || (hasAsciiUpper && hasAsciiLower))) {
                 return true
             }
-            if (coreLen > MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN && avgTokenProb < HIGH_CONFIDENCE_LONG_FREE_TEXT_PROB) {
+            val boxArea = boxWidth * boxHeight
+            val minLongProb = minLongFreeTextOcrProb(detScore = detScore, boxArea = boxArea)
+            if (coreLen > MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN && avgTokenProb < minLongProb) {
                 return true
             }
-            val boxArea = boxWidth * boxHeight
             if (boxArea in 1f..3_200f && coreLen > 28 && avgTokenProb < 0.85f) {
                 return true
             }
         }
 
         return false
+    }
+
+    internal fun minLongFreeTextOcrProb(
+        detScore: Float,
+        boxArea: Float,
+    ): Float {
+        return when {
+            detScore < HIGH_DET_FREE_TEXT_SCORE -> STRICT_LONG_FREE_TEXT_OCR_PROB
+            detScore >= VERY_HIGH_DET_FREE_TEXT_SCORE &&
+                (boxArea == 0f || boxArea >= LARGE_NARRATION_MIN_AREA_PX) ->
+                LARGE_NARRATION_LONG_FREE_TEXT_OCR_PROB
+            else -> HIGH_DET_LONG_FREE_TEXT_OCR_PROB
+        }
     }
 
     internal fun minFreeTextOcrProb(detScore: Float): Float {
