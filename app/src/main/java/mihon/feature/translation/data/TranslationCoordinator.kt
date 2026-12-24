@@ -21,6 +21,7 @@ import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.translator.FallbackTranslator
+import mihon.feature.translation.data.vision.SfxTextClassifier
 import mihon.feature.translation.domain.engine.ImageTypesetter
 import mihon.feature.translation.domain.engine.OcrEngine
 import mihon.feature.translation.domain.engine.TextDetector
@@ -410,10 +411,7 @@ class TranslationCoordinator(
 
         var bitmapReleased = false
         try {
-            val detectedBlocks = filterBlocksForSfxMode(
-                blocks = textDetector.detect(originalBitmap),
-                sfxMode = sfxMode,
-            )
+            val detectedBlocks = textDetector.detect(originalBitmap)
             if (detectedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) { "Detector returned 0 blocks -> NoText" }
                 cache.putMeta(
@@ -431,15 +429,46 @@ class TranslationCoordinator(
                 return@withContext
             }
 
-            val recognizedBlocks = ocrEngine.recognize(
+            val rawRecognizedBlocks = ocrEngine.recognize(
                 bitmap = originalBitmap,
                 blocks = detectedBlocks,
                 onProgress = { progress ->
                     page.translationStateFlow.value = TranslationStatus.Detecting(progress = progress)
                 },
             ).filter { it.originalText.isNotBlank() }
-            if (recognizedBlocks.isEmpty()) {
+            if (rawRecognizedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) { "OCR returned 0 non-blank blocks -> NoText" }
+                cache.putMeta(
+                    imageHash = imageHash,
+                    configFingerprint = configFingerprint,
+                    meta = PageTranslationMeta(
+                        imageHash = imageHash,
+                        blocks = emptyList(),
+                        engineUsed = "none",
+                        translatedAtEpochMs = clock(),
+                    ),
+                )
+                page.translatedStream = null
+                page.translationStateFlow.value = TranslationStatus.NoText
+                return@withContext
+            }
+
+            val classification = SfxTextClassifier.reclassifyBlocks(rawRecognizedBlocks)
+            debugLogger?.info(STAGE, pageNumber = page.number) {
+                "Classified ${classification.blocks.size} OCR blocks: " +
+                    "bubble=${classification.bubbleDialogueCount}, " +
+                    "freePromotedToDialogue=${classification.promotedFreeDialogueCount}, " +
+                    "trueSfx=${classification.retainedSfxCount} (sfxMode=$sfxMode)"
+            }
+
+            val recognizedBlocks = filterBlocksForSfxMode(
+                blocks = classification.blocks,
+                sfxMode = sfxMode,
+            )
+            if (recognizedBlocks.isEmpty()) {
+                debugLogger?.info(STAGE, pageNumber = page.number) {
+                    "All ${classification.blocks.size} recognized blocks are true SFX skipped by $sfxMode -> NoText"
+                }
                 cache.putMeta(
                     imageHash = imageHash,
                     configFingerprint = configFingerprint,

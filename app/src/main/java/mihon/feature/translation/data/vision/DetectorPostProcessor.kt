@@ -13,6 +13,7 @@ internal object DetectorPostProcessor {
 
     const val INPUT_SIZE = 640
     const val DEFAULT_SCORE_THRESHOLD = 0.35f
+    const val DEFAULT_FREE_TEXT_SCORE_THRESHOLD = 0.25f
     const val DEFAULT_NMS_IOU_THRESHOLD = 0.45f
     const val MIN_BOX_SIZE_PX = 12f
     const val MAX_SINGLE_TILE_HEIGHT = 2000
@@ -101,7 +102,8 @@ internal object DetectorPostProcessor {
         tileWidth: Int,
         tileHeight: Int,
         tileTopOffset: Int,
-        scoreThreshold: Float = DEFAULT_SCORE_THRESHOLD,
+        bubbleScoreThreshold: Float = DEFAULT_SCORE_THRESHOLD,
+        freeTextScoreThreshold: Float = DEFAULT_FREE_TEXT_SCORE_THRESHOLD,
     ): List<RawDetection> {
         if (numQueries <= 0 || numClasses <= CLASS_TEXT_BUBBLE) return emptyList()
         if (logitsFlat.size < numQueries * numClasses || predBoxesFlat.size < numQueries * 4) return emptyList()
@@ -121,18 +123,19 @@ internal object DetectorPostProcessor {
                 -1f
             }
 
-            // Class 0 (bubble container) is intentionally ignored; pick best between text_bubble (1) and text_free (2)
+            // Class 0 (bubble container) is intentionally ignored; text_free uses a slightly lower
+            // threshold so small unbubbled narration/monologue lines are retained for OCR classification.
             val bestClass: Int
             val bestScore: Float
-            if (scoreFreeText > scoreBubbleText) {
+            if (scoreBubbleText >= bubbleScoreThreshold && scoreBubbleText >= scoreFreeText) {
+                bestClass = CLASS_TEXT_BUBBLE
+                bestScore = scoreBubbleText
+            } else if (scoreFreeText >= freeTextScoreThreshold) {
                 bestClass = CLASS_TEXT_FREE
                 bestScore = scoreFreeText
             } else {
-                bestClass = CLASS_TEXT_BUBBLE
-                bestScore = scoreBubbleText
+                continue
             }
-
-            if (bestScore < scoreThreshold) continue
 
             val boxOffset = q * 4
             val cx = predBoxesFlat[boxOffset]
@@ -177,7 +180,8 @@ internal object DetectorPostProcessor {
         tileWidth: Int,
         tileHeight: Int,
         tileTopOffset: Int,
-        scoreThreshold: Float = DEFAULT_SCORE_THRESHOLD,
+        bubbleScoreThreshold: Float = DEFAULT_SCORE_THRESHOLD,
+        freeTextScoreThreshold: Float = DEFAULT_FREE_TEXT_SCORE_THRESHOLD,
     ): List<RawDetection> {
         val count = minOf(labels.size, scoresFlat.size, boxesFlat.size / 4)
         if (count <= 0) return emptyList()
@@ -193,9 +197,13 @@ internal object DetectorPostProcessor {
         val detections = ArrayList<RawDetection>()
         for (i in 0 until count) {
             val label = labels[i]
-            if (label != CLASS_TEXT_BUBBLE && label != CLASS_TEXT_FREE) continue
+            val minThreshold = when (label) {
+                CLASS_TEXT_BUBBLE -> bubbleScoreThreshold
+                CLASS_TEXT_FREE -> freeTextScoreThreshold
+                else -> continue
+            }
             val score = scoresFlat[i]
-            if (score < scoreThreshold) continue
+            if (score < minThreshold) continue
 
             val offset = i * 4
             val left = boxesFlat[offset] * scaleX

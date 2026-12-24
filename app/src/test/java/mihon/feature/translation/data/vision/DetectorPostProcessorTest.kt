@@ -70,17 +70,22 @@ class DetectorPostProcessorTest {
     }
 
     @Test
-    fun `decodeOfficialOutputs filters class 0 and low scores and applies tile offset`() {
+    fun `decodeOfficialOutputs filters class 0 and low scores keeps 0_28 free text and applies tile offset`() {
         val labels = intArrayOf(
             DetectorPostProcessor.CLASS_BUBBLE,
             DetectorPostProcessor.CLASS_TEXT_BUBBLE,
+            DetectorPostProcessor.CLASS_TEXT_BUBBLE,
+            DetectorPostProcessor.CLASS_TEXT_FREE,
             DetectorPostProcessor.CLASS_TEXT_FREE,
         )
-        val scores = floatArrayOf(0.99f, 0.82f, 0.20f)
+        // 0.30 bubble is dropped (<0.35), while 0.28 text_free narration is kept (>=0.25) and 0.20 text_free is dropped
+        val scores = floatArrayOf(0.99f, 0.82f, 0.30f, 0.28f, 0.20f)
         val boxes = floatArrayOf(
             10f, 10f, 200f, 200f,
             100f, 50f, 180f, 250f,
-            300f, 60f, 400f, 120f,
+            200f, 50f, 260f, 200f,
+            300f, 60f, 380f, 220f,
+            420f, 60f, 500f, 120f,
         )
 
         val decoded = DetectorPostProcessor.decodeOfficialOutputs(
@@ -92,10 +97,11 @@ class DetectorPostProcessorTest {
             tileTopOffset = 1000,
         )
 
-        decoded shouldHaveSize 1
-        decoded.single().top shouldBe 1050f
-        decoded.single().bottom shouldBe 1250f
-        decoded.single().classId shouldBe DetectorPostProcessor.CLASS_TEXT_BUBBLE
+        decoded shouldHaveSize 2
+        decoded[0].top shouldBe 1050f
+        decoded[0].bottom shouldBe 1250f
+        decoded[0].classId shouldBe DetectorPostProcessor.CLASS_TEXT_BUBBLE
+        decoded[1].classId shouldBe DetectorPostProcessor.CLASS_TEXT_FREE
     }
 
     @Test

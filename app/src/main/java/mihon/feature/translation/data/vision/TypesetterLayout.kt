@@ -20,6 +20,9 @@ internal object TypesetterLayout {
     private const val VERTICAL_CELL_HEIGHT_FACTOR = 1.06f
     private const val VERTICAL_COLUMN_WIDTH_FACTOR = 1.22f
     private const val HORIZONTAL_LINE_HEIGHT_FACTOR = 1.24f
+    private const val CONSECUTIVE_ELLIPSIS_ADVANCE = 0.78f
+    private const val CONSECUTIVE_DASH_ADVANCE = 0.72f
+    private const val CORNER_PUNCTUATION_ADVANCE = 0.85f
 
     private const val DARK_INK_COLOR = 0xFF181818.toInt()
     private const val LIGHT_INK_COLOR = 0xFFF5F5F5.toInt()
@@ -28,11 +31,41 @@ internal object TypesetterLayout {
     private val CLOSING_PUNCTUATION = setOf(
         '。', '，', '、', '！', '？', '：', '；',
         '.', ',', '!', '?', ':', ';',
-        '」', '』', '）', ')', '】', '》', '〉', '｝', '}', '］', ']',
+        '」', '』', '）', ')', '】', '》', '〉', '〕', '｝', '}', '］', ']',
         '﹂', '﹄', '︶', '︼', '︾', '﹀', '︸', '﹈',
+        '…', '⋯', '‥',
     )
 
     private val CORNER_PUNCTUATION = setOf('，', '。', '、')
+
+    private val ELLIPSIS_CHARS = setOf('…', '⋯', '‥')
+    private val DASH_CHARS = setOf('—', '–', '―')
+
+    private val OPENING_ROTATED_BRACKETS = setOf(
+        '(', '（', '[', '［', '{', '｛',
+        '「', '『', '【', '《', '〈', '〔',
+    )
+
+    private val CLOSING_ROTATED_BRACKETS = setOf(
+        ')', '）', ']', '］', '}', '｝',
+        '」', '』', '】', '》', '〉', '〕',
+    )
+
+    /**
+     * Horizontal punctuation and brackets that must be rotated +90 degrees clockwise on Canvas
+     * instead of relying on font-specific Unicode vertical presentation forms.
+     */
+    internal val ROTATABLE_VERTICAL_PUNCTUATION = setOf(
+        '…', '⋯', '‥',
+        '—', '–', '―', '-',
+        '~', '～', '〜', 'ー',
+        '(', ')', '（', '）',
+        '[', ']', '［', '］',
+        '{', '}', '｛', '｝',
+        '「', '」', '『', '』',
+        '【', '】', '《', '》',
+        '〈', '〉', '〔', '〕',
+    )
 
     enum class BackingStyle {
         SOLID_BUBBLE,
@@ -52,6 +85,8 @@ internal object TypesetterLayout {
         val rotateDegrees: Float = 0f,
         val offsetXFraction: Float = 0f,
         val offsetYFraction: Float = 0f,
+        val cellAdvanceFactor: Float = 1f,
+        val centerByInkBounds: Boolean = false,
     )
 
     sealed interface TextLayoutPlan {
@@ -66,7 +101,15 @@ internal object TypesetterLayout {
             val totalWidthPx: Float
                 get() = columns.size * columnSpacingPx
             val totalHeightPx: Float
-                get() = (columns.maxOfOrNull { it.size } ?: 0) * cellHeightPx
+                get() = columns.maxOfOrNull(::columnHeightPx) ?: 0f
+
+            fun columnHeightPx(column: List<VerticalGlyph>): Float {
+                var sum = 0f
+                for (glyph in column) {
+                    sum += glyph.cellAdvanceFactor * cellHeightPx
+                }
+                return sum
+            }
         }
 
         data class Horizontal(
@@ -108,31 +151,25 @@ internal object TypesetterLayout {
 
     fun mapVerticalGlyph(ch: Char): VerticalGlyph {
         return when (ch) {
-            '「' -> VerticalGlyph('﹁')
-            '」' -> VerticalGlyph('﹂')
-            '『' -> VerticalGlyph('﹃')
-            '』' -> VerticalGlyph('﹄')
-            '（', '(' -> VerticalGlyph('︵')
-            '）', ')' -> VerticalGlyph('︶')
-            '【' -> VerticalGlyph('︻')
-            '】' -> VerticalGlyph('︼')
-            '《' -> VerticalGlyph('︽')
-            '》' -> VerticalGlyph('︾')
-            '〈' -> VerticalGlyph('︿')
-            '〉' -> VerticalGlyph('﹀')
-            '｛', '{' -> VerticalGlyph('︷')
-            '｝', '}' -> VerticalGlyph('︸')
-            '［', '[' -> VerticalGlyph('﹇')
-            '］', ']' -> VerticalGlyph('﹈')
-            '—', '―', 'ー' -> VerticalGlyph('︱')
-            '…' -> VerticalGlyph('︙')
-            '‥' -> VerticalGlyph('︰')
-            '～', '~' -> VerticalGlyph(ch, rotateDegrees = 90f)
-            '-' -> VerticalGlyph('-', rotateDegrees = 90f)
+            in ROTATABLE_VERTICAL_PUNCTUATION -> {
+                val bracketNudgeY = when (ch) {
+                    in OPENING_ROTATED_BRACKETS -> 0.08f
+                    in CLOSING_ROTATED_BRACKETS -> -0.08f
+                    else -> 0f
+                }
+                VerticalGlyph(
+                    char = ch,
+                    rotateDegrees = 90f,
+                    offsetYFraction = bracketNudgeY,
+                    centerByInkBounds = true,
+                )
+            }
             in CORNER_PUNCTUATION -> VerticalGlyph(
                 char = ch,
-                offsetXFraction = 0.28f,
+                offsetXFraction = 0.26f,
                 offsetYFraction = -0.22f,
+                cellAdvanceFactor = CORNER_PUNCTUATION_ADVANCE,
+                centerByInkBounds = true,
             )
             else -> VerticalGlyph(ch)
         }
@@ -378,7 +415,23 @@ internal object TypesetterLayout {
         if (columns.isEmpty()) {
             columns.add(mutableListOf())
         }
-        return columns
+        return columns.map(::applyCohesiveVerticalSpacing)
+    }
+
+    private fun applyCohesiveVerticalSpacing(column: List<VerticalGlyph>): List<VerticalGlyph> {
+        if (column.size <= 1) return column
+        return column.mapIndexed { index, glyph ->
+            val ch = glyph.char
+            val prevChar = column.getOrNull(index - 1)?.char
+            val nextChar = column.getOrNull(index + 1)?.char
+            when {
+                ch in ELLIPSIS_CHARS && (prevChar in ELLIPSIS_CHARS || nextChar in ELLIPSIS_CHARS) ->
+                    glyph.copy(cellAdvanceFactor = CONSECUTIVE_ELLIPSIS_ADVANCE)
+                ch in DASH_CHARS && (prevChar in DASH_CHARS || nextChar in DASH_CHARS) ->
+                    glyph.copy(cellAdvanceFactor = CONSECUTIVE_DASH_ADVANCE)
+                else -> glyph
+            }
+        }
     }
 
     internal fun wrapHorizontalLines(

@@ -3,10 +3,11 @@ package mihon.feature.translation.data.vision
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.core.graphics.get
-import androidx.core.graphics.withRotation
+import androidx.core.graphics.withTranslation
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -207,6 +208,7 @@ class CanvasTypesetter(
             is TextLayoutPlan.Vertical -> {
                 fillPaint.textAlign = Paint.Align.CENTER
                 strokePaint.textAlign = Paint.Align.CENTER
+                val boundsScratch = Rect()
 
                 val totalWidth = plan.totalWidthPx
                 val startRightCenterX = rect.centerX() + (totalWidth * 0.5f) - (plan.columnSpacingPx * 0.5f)
@@ -214,28 +216,27 @@ class CanvasTypesetter(
                 for ((colIndex, column) in plan.columns.withIndex()) {
                     if (column.isEmpty()) continue
                     val colCenterX = startRightCenterX - colIndex * plan.columnSpacingPx
-                    val colHeight = column.size * plan.cellHeightPx
-                    val startCellCenterY = rect.centerY() - (colHeight * 0.5f) + (plan.cellHeightPx * 0.5f)
+                    val colHeight = plan.columnHeightPx(column)
+                    var cursorY = rect.centerY() - (colHeight * 0.5f)
 
-                    for ((rowIndex, glyph) in column.withIndex()) {
+                    for (glyph in column) {
+                        val glyphCellHeight = plan.cellHeightPx * glyph.cellAdvanceFactor
                         val cx = colCenterX + glyph.offsetXFraction * plan.fontSizePx
-                        val cy = startCellCenterY + rowIndex * plan.cellHeightPx +
+                        val cy = cursorY + (glyphCellHeight * 0.5f) +
                             glyph.offsetYFraction * plan.fontSizePx
-                        val str = glyph.char.toString()
+                        cursorY += glyphCellHeight
 
-                        if (glyph.rotateDegrees != 0f) {
-                            canvas.withRotation(glyph.rotateDegrees, cx, cy) {
-                                if (drawStroke) {
-                                    drawText(str, cx, cy + glyphCenterOffsetY, strokePaint)
-                                }
-                                drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
-                            }
-                        } else {
-                            if (drawStroke) {
-                                canvas.drawText(str, cx, cy + glyphCenterOffsetY, strokePaint)
-                            }
-                            canvas.drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
-                        }
+                        drawVerticalGlyph(
+                            canvas = canvas,
+                            glyph = glyph,
+                            cx = cx,
+                            cy = cy,
+                            glyphCenterOffsetY = glyphCenterOffsetY,
+                            drawStroke = drawStroke,
+                            fillPaint = fillPaint,
+                            strokePaint = strokePaint,
+                            boundsScratch = boundsScratch,
+                        )
                     }
                 }
             }
@@ -256,6 +257,57 @@ class CanvasTypesetter(
                     canvas.drawText(line, centerX, baselineY, fillPaint)
                 }
             }
+        }
+    }
+
+    private fun drawVerticalGlyph(
+        canvas: Canvas,
+        glyph: TypesetterLayout.VerticalGlyph,
+        cx: Float,
+        cy: Float,
+        glyphCenterOffsetY: Float,
+        drawStroke: Boolean,
+        fillPaint: Paint,
+        strokePaint: Paint,
+        boundsScratch: Rect,
+    ) {
+        val str = glyph.char.toString()
+        if (glyph.rotateDegrees != 0f || glyph.centerByInkBounds) {
+            val prevFillAlign = fillPaint.textAlign
+            val prevStrokeAlign = strokePaint.textAlign
+            fillPaint.textAlign = Paint.Align.LEFT
+            strokePaint.textAlign = Paint.Align.LEFT
+            fillPaint.getTextBounds(str, 0, str.length, boundsScratch)
+
+            val drawX: Float
+            val drawY: Float
+            if (!boundsScratch.isEmpty) {
+                drawX = -(boundsScratch.left + boundsScratch.right) * 0.5f
+                drawY = -(boundsScratch.top + boundsScratch.bottom) * 0.5f
+            } else {
+                drawX = -fillPaint.measureText(str) * 0.5f
+                drawY = glyphCenterOffsetY
+            }
+
+            try {
+                canvas.withTranslation(cx, cy) {
+                    if (glyph.rotateDegrees != 0f) {
+                        rotate(glyph.rotateDegrees)
+                    }
+                    if (drawStroke) {
+                        drawText(str, drawX, drawY, strokePaint)
+                    }
+                    drawText(str, drawX, drawY, fillPaint)
+                }
+            } finally {
+                fillPaint.textAlign = prevFillAlign
+                strokePaint.textAlign = prevStrokeAlign
+            }
+        } else {
+            if (drawStroke) {
+                canvas.drawText(str, cx, cy + glyphCenterOffsetY, strokePaint)
+            }
+            canvas.drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
         }
     }
 }

@@ -281,7 +281,7 @@ class TranslationPreferences(
             .sortedBy { it.key }
             .joinToString("\n") { "${it.key}=${it.value}" }
         val payload = buildString {
-            append("v2|")
+            append("$CONFIG_CACHE_VERSION|")
             append(effectiveMode.name)
             append('|')
             if (effectiveMode != TranslationEngineMode.LOCAL_ONLY) {
@@ -307,7 +307,7 @@ class TranslationPreferences(
     ): String {
         val clamped = scale.coerceIn(MIN_FONT_SCALE, MAX_FONT_SCALE)
         val percentage = (clamped * 100f).roundToInt()
-        return "v2_scale_${percentage}_sfx_${currentSfxMode.name}"
+        return "${RENDER_CACHE_VERSION}_scale_${percentage}_sfx_${currentSfxMode.name}"
     }
 
     fun getStats(): TranslationStats {
@@ -379,5 +379,7 @@ class TranslationPreferences(
         const val MAX_FONT_SCALE = 1.5f
         const val DEFAULT_MODEL_MIRROR_URL = "https://hf-mirror.com"
         const val OFFICIAL_HF_BASE_URL = "https://huggingface.co"
+        const val CONFIG_CACHE_VERSION = "v3"
+        const val RENDER_CACHE_VERSION = "v3"
     }
 }

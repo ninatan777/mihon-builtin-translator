@@ -164,9 +164,12 @@ class TranslationCoordinatorTest {
             val detected = listOf(
                 TextBlock(1, 10f, 10f, 60f, 150f, isVertical = true, originalText = ""),
                 TextBlock(2, 80f, 10f, 120f, 150f, isVertical = true, originalText = "", isSfx = true),
+                TextBlock(3, 140f, 10f, 180f, 150f, isVertical = true, originalText = "", isSfx = true),
             )
             val recognized = listOf(
                 TextBlock(1, 10f, 10f, 60f, 150f, isVertical = true, originalText = "行くぞ！"),
+                TextBlock(2, 80f, 10f, 120f, 150f, isVertical = true, originalText = "……隣かぁ", isSfx = true),
+                TextBlock(3, 140f, 10f, 180f, 150f, isVertical = true, originalText = "ゴゴゴ", isSfx = true),
             )
 
             val observedOcrProgress = mutableListOf<Float>()
@@ -180,9 +183,13 @@ class TranslationCoordinatorTest {
                 recognized
             }
             val capturedContexts = mutableListOf<TranslationContext>()
-            coEvery { translator.translatePage(any(), capture(capturedContexts)) } answers {
+            val capturedTranslatedInputs = mutableListOf<List<TextBlock>>()
+            coEvery { translator.translatePage(capture(capturedTranslatedInputs), capture(capturedContexts)) } answers {
                 TranslationBatchResult.Success(
-                    translations = mapOf(1 to "出发吧！"),
+                    translations = mapOf(
+                        1 to "出发吧！",
+                        2 to "……在隔壁啊",
+                    ),
                     engineUsed = "deepseek-chat",
                     promptTokens = 50L,
                     completionTokens = 12L,
@@ -218,10 +225,13 @@ class TranslationCoordinatorTest {
             pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
             pages[0].stream shouldBe page0OriginalStream
 
-            // SFX block was filtered out before OCR under SPEECH_ONLY_KEEP_SFX
+            // OCR runs on all 3 detected blocks first; unbubbled Kanji monologue (#2) is promoted to dialogue
+            // while true katakana SFX (#3) is skipped before LLM under SPEECH_ONLY_KEEP_SFX
             coVerify(exactly = 2) {
-                val _ = ocr.recognize(any(), match { blocks -> blocks.none { it.isSfx } }, any())
+                val _ = ocr.recognize(any(), match { blocks -> blocks.size == 3 }, any())
             }
+            capturedTranslatedInputs.first().map { it.id } shouldBe listOf(1, 2)
+            capturedTranslatedInputs.first().all { !it.isSfx } shouldBe true
             observedOcrProgress shouldContain 0.5f
             observedOcrProgress shouldContain 1.0f
 

@@ -1,6 +1,7 @@
 package mihon.feature.translation.data.vision
 
 import io.kotest.matchers.floats.shouldBeGreaterThan
+import io.kotest.matchers.floats.shouldBeLessThan
 import io.kotest.matchers.floats.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
@@ -51,22 +52,47 @@ class CanvasTypesetterLayoutTest {
     }
 
     @Test
-    fun `maps vertical Chinese punctuation and rotates wave dash`() {
-        TypesetterLayout.mapVerticalGlyph('…').char shouldBe '︙'
-        TypesetterLayout.mapVerticalGlyph('—').char shouldBe '︱'
-        TypesetterLayout.mapVerticalGlyph('「').char shouldBe '﹁'
-        TypesetterLayout.mapVerticalGlyph('」').char shouldBe '﹂'
-        TypesetterLayout.mapVerticalGlyph('『').char shouldBe '﹃'
-        TypesetterLayout.mapVerticalGlyph('』').char shouldBe '﹄'
-        TypesetterLayout.mapVerticalGlyph('（').char shouldBe '︵'
-        TypesetterLayout.mapVerticalGlyph('）').char shouldBe '︶'
+    fun `rotates vertical punctuation 90 degrees with ink-bounds centering and offsets corner marks`() {
+        val rotatableChars = listOf(
+            '…', '⋯', '—', '–', '―', '~', '～', '〜', 'ー',
+            '(', ')', '（', '）', '[', ']',
+            '「', '」', '『', '』', '【', '】', '《', '》', '〈', '〉', '〔', '〕',
+        )
+        for (ch in rotatableChars) {
+            val glyph = TypesetterLayout.mapVerticalGlyph(ch)
+            glyph.char shouldBe ch
+            glyph.rotateDegrees shouldBe 90f
+            glyph.centerByInkBounds shouldBe true
+        }
 
-        val wave = TypesetterLayout.mapVerticalGlyph('～')
-        wave.char shouldBe '～'
-        wave.rotateDegrees shouldBe 90f
+        for (corner in listOf('。', '，', '、')) {
+            val glyph = TypesetterLayout.mapVerticalGlyph(corner)
+            glyph.char shouldBe corner
+            glyph.rotateDegrees shouldBe 0f
+            glyph.centerByInkBounds shouldBe true
+            glyph.offsetXFraction shouldBeGreaterThan 0f
+            glyph.offsetYFraction shouldBeLessThan 0f
+        }
+    }
 
-        val comma = TypesetterLayout.mapVerticalGlyph('，')
-        comma.offsetXFraction shouldBeGreaterThan 0f
+    @Test
+    fun `tightens vertical spacing for consecutive ellipses and consecutive dashes`() {
+        val ellipsisCol = TypesetterLayout.wrapVerticalColumns("什么……？", maxCharsPerColumn = 10).single()
+        ellipsisCol[0].cellAdvanceFactor shouldBe 1f
+        ellipsisCol[2].char shouldBe '…'
+        ellipsisCol[3].char shouldBe '…'
+        ellipsisCol[2].cellAdvanceFactor shouldBeLessThan 1f
+        ellipsisCol[3].cellAdvanceFactor shouldBeLessThan 1f
+
+        val dashCol = TypesetterLayout.wrapVerticalColumns("——等等", maxCharsPerColumn = 10).single()
+        dashCol[0].char shouldBe '—'
+        dashCol[1].char shouldBe '—'
+        dashCol[0].cellAdvanceFactor shouldBeLessThan 1f
+        dashCol[1].cellAdvanceFactor shouldBeLessThan 1f
+
+        val singleEllipsisCol = TypesetterLayout.wrapVerticalColumns("是吗…", maxCharsPerColumn = 10).single()
+        singleEllipsisCol.last().char shouldBe '…'
+        singleEllipsisCol.last().cellAdvanceFactor shouldBe 1f
     }
 
     @Test
