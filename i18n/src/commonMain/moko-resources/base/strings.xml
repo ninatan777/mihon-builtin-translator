@@ -1314,4 +1314,10 @@
     <string name="chapter_pretranslated_content_desc">Chapter pre-translated</string>
     <string name="action_re_pretranslate_chapter">Re-pretranslate chapter</string>
     <string name="pref_translation_comic_font_import_failed_detail">Failed to import font: %1$s</string>
+    <string name="pref_translation_clear_cache_dual_summary">Translation: %1$s · Chapter images: %2$s</string>
+    <string name="pref_translation_clear_cache_target_label">What to delete</string>
+    <string name="pref_translation_clear_cache_target_translation_only">Translation results only (keep chapter images)</string>
+    <string name="pref_translation_clear_cache_target_both">Both translation results &amp; chapter image cache</string>
+    <string name="pref_translation_clear_cache_chapter_note">Only temporary online chapter image cache (%1$s) is cleared; manually downloaded offline chapters are never deleted.</string>
+    <string name="pref_translation_cache_cleared_both">Cleared %1$d translation entries and %2$d cached chapter image entries</string>
 </resources>

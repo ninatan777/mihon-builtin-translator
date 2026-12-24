@@ -1117,4 +1117,10 @@
     <string name="chapter_pretranslated_content_desc">本话已完成预汉化</string>
     <string name="action_re_pretranslate_chapter">重新预汉化本话</string>
     <string name="pref_translation_comic_font_import_failed_detail">字体导入失败：%1$s</string>
+    <string name="pref_translation_clear_cache_dual_summary">翻译结果：%1$s · 章节原图缓存：%2$s</string>
+    <string name="pref_translation_clear_cache_target_label">选择删除范围</string>
+    <string name="pref_translation_clear_cache_target_translation_only">仅删除翻译结果（保留章节原图缓存）</string>
+    <string name="pref_translation_clear_cache_target_both">同时删除翻译结果和章节原图缓存</string>
+    <string name="pref_translation_clear_cache_chapter_note">说明：章节原图缓存仅清理在线阅读临时图片缓存（%1$s），绝不会删除您手动离线下载保存的漫画章节。</string>
+    <string name="pref_translation_cache_cleared_both">已清理 %1$d 项翻译缓存与 %2$d 项章节原图缓存</string>
 </resources>

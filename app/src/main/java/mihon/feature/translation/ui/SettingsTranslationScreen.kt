@@ -73,6 +73,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import logcat.LogPriority
 import mihon.app.di.appGraph
+import mihon.data.cache.ChapterCache
 import mihon.feature.translation.data.TranslationCache
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
@@ -121,6 +122,7 @@ data object SettingsTranslationScreen : SearchableSettings {
         val graph = remember { context.appGraph }
         val translationPreferences = remember { graph.translationPreferences }
         val translationCache = remember { graph.translationCache }
+        val chapterCache = remember { graph.chapterCache }
         val modelManager = remember { graph.translationModelManager }
         val fontManager = remember { graph.translationFontManager }
         val pretranslateManager = remember { graph.chapterPretranslateManager }
@@ -236,6 +238,7 @@ data object SettingsTranslationScreen : SearchableSettings {
                 getStorageAndModelsGroup(
                     translationPreferences = translationPreferences,
                     translationCache = translationCache,
+                    chapterCache = chapterCache,
                     modelManager = modelManager,
                     localTranslator = localTranslator,
                     getLibraryManga = getLibraryManga,
@@ -496,6 +499,7 @@ data object SettingsTranslationScreen : SearchableSettings {
     private fun getStorageAndModelsGroup(
         translationPreferences: TranslationPreferences,
         translationCache: TranslationCache,
+        chapterCache: ChapterCache,
         modelManager: TranslationModelManager,
         localTranslator: LocalLlamaTranslator,
         getLibraryManga: GetLibraryManga,
@@ -511,6 +515,9 @@ data object SettingsTranslationScreen : SearchableSettings {
         var cacheRefreshCounter by remember { mutableIntStateOf(0) }
         val cacheReadableSize by produceState("", cacheRefreshCounter) {
             value = translationCache.readableSize()
+        }
+        val chapterCacheReadableSize by produceState("", cacheRefreshCounter) {
+            value = chapterCache.readableSize()
         }
 
         val protectedIdsRaw by translationPreferences.cacheProtectedMangaIds.collectAsState()
@@ -534,21 +541,33 @@ data object SettingsTranslationScreen : SearchableSettings {
 
         if (showClearCacheDialog) {
             ClearTranslationCacheDialog(
+                chapterCacheSize = chapterCacheReadableSize,
                 protectedCount = protectedCount,
-                onConfirm = { includeProtected ->
+                onConfirm = { includeProtected, alsoClearChapterImages ->
                     showClearCacheDialog = false
                     scope.launch {
                         try {
-                            val deletedCount = translationCache.clear(
+                            val deletedTranslationCount = translationCache.clear(
                                 includeProtected = includeProtected,
                                 protectedIds = translationPreferences.protectedMangaIdSet(),
                             )
-                            context.toast(
-                                context.stringResource(
-                                    MR.strings.pref_translation_cache_cleared,
-                                    deletedCount,
-                                ),
-                            )
+                            if (alsoClearChapterImages) {
+                                val deletedChapterCount = chapterCache.clear()
+                                context.toast(
+                                    context.stringResource(
+                                        MR.strings.pref_translation_cache_cleared_both,
+                                        deletedTranslationCount,
+                                        deletedChapterCount,
+                                    ),
+                                )
+                            } else {
+                                context.toast(
+                                    context.stringResource(
+                                        MR.strings.pref_translation_cache_cleared,
+                                        deletedTranslationCount,
+                                    ),
+                                )
+                            }
                             cacheRefreshCounter++
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
@@ -660,7 +679,11 @@ data object SettingsTranslationScreen : SearchableSettings {
                 ),
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.pref_translation_clear_cache),
-                    subtitle = stringResource(MR.strings.used_cache, cacheReadableSize),
+                    subtitle = stringResource(
+                        MR.strings.pref_translation_clear_cache_dual_summary,
+                        cacheReadableSize,
+                        chapterCacheReadableSize,
+                    ),
                     onClick = { showClearCacheDialog = true },
                 ),
                 Preference.PreferenceItem.TextPreference(
@@ -1902,10 +1925,12 @@ private fun ActivePretranslateCard(
 
 @Composable
 private fun ClearTranslationCacheDialog(
+    chapterCacheSize: String,
     protectedCount: Int,
-    onConfirm: (includeProtected: Boolean) -> Unit,
+    onConfirm: (includeProtected: Boolean, alsoClearChapterImages: Boolean) -> Unit,
     onDismissRequest: () -> Unit,
 ) {
+    var alsoClearChapterImages by remember { mutableStateOf(false) }
     var clearAllIncludingProtected by remember { mutableStateOf(protectedCount == 0) }
 
     AlertDialog(
@@ -1914,27 +1939,54 @@ private fun ClearTranslationCacheDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
+                    text = stringResource(MR.strings.pref_translation_clear_cache_target_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                MirrorOptionRow(
+                    selected = !alsoClearChapterImages,
+                    label = stringResource(MR.strings.pref_translation_clear_cache_target_translation_only),
+                    onClick = { alsoClearChapterImages = false },
+                )
+                MirrorOptionRow(
+                    selected = alsoClearChapterImages,
+                    label = stringResource(MR.strings.pref_translation_clear_cache_target_both),
+                    onClick = { alsoClearChapterImages = true },
+                )
+                Text(
                     text = stringResource(
-                        MR.strings.pref_translation_clear_cache_dialog_message,
-                        protectedCount,
+                        MR.strings.pref_translation_clear_cache_chapter_note,
+                        chapterCacheSize,
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                MirrorOptionRow(
-                    selected = !clearAllIncludingProtected,
-                    label = stringResource(MR.strings.pref_translation_clear_cache_non_whitelisted),
-                    onClick = { clearAllIncludingProtected = false },
-                )
-                MirrorOptionRow(
-                    selected = clearAllIncludingProtected,
-                    label = stringResource(MR.strings.pref_translation_clear_cache_all),
-                    onClick = { clearAllIncludingProtected = true },
-                )
+
+                if (protectedCount > 0) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    Text(
+                        text = stringResource(
+                            MR.strings.pref_translation_clear_cache_dialog_message,
+                            protectedCount,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    MirrorOptionRow(
+                        selected = !clearAllIncludingProtected,
+                        label = stringResource(MR.strings.pref_translation_clear_cache_non_whitelisted),
+                        onClick = { clearAllIncludingProtected = false },
+                    )
+                    MirrorOptionRow(
+                        selected = clearAllIncludingProtected,
+                        label = stringResource(MR.strings.pref_translation_clear_cache_all),
+                        onClick = { clearAllIncludingProtected = true },
+                    )
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(clearAllIncludingProtected) }) {
+            TextButton(onClick = { onConfirm(clearAllIncludingProtected, alsoClearChapterImages) }) {
                 Text(stringResource(MR.strings.action_ok))
             }
         },
