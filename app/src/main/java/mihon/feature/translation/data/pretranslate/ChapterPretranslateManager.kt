@@ -246,7 +246,7 @@ class ChapterPretranslateManager internal constructor(
         if (cancelAllNeeded) {
             cancel()
         } else if (chapterJobToCancel != null) {
-            chapterJobToCancel?.cancel()
+            chapterJobToCancel.cancel()
             debugLogger?.info(STAGE) { "Cancelled active pre-translation for chapterId=$chapterId" }
         }
     }

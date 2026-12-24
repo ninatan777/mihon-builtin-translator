@@ -43,6 +43,11 @@ class OpenAiCompatibleTranslator(
     private val debugLogger: TranslationDebugLogger? = null,
 ) : TextTranslator {
 
+    private val requestJson = Json(from = json) {
+        encodeDefaults = false
+        explicitNulls = false
+    }
+
     override suspend fun translatePage(
         blocks: List<TextBlock>,
         context: TranslationContext,
@@ -83,6 +88,7 @@ class OpenAiCompatibleTranslator(
         }
         val requestStart = TimeSource.Monotonic.markNow()
 
+        val thinkingConfig = resolveThinkingConfig(endpointUrl = endpointUrl, model = model)
         val requestPayload = ChatCompletionRequest(
             model = model,
             temperature = 0.2,
@@ -96,9 +102,10 @@ class OpenAiCompatibleTranslator(
                     content = buildUserPayload(activeBlocks, context),
                 ),
             ),
+            thinking = thinkingConfig,
         )
 
-        val requestBody = json.encodeToString(requestPayload).toRequestBody(jsonMime)
+        val requestBody = requestJson.encodeToString(requestPayload).toRequestBody(jsonMime)
         val headers = Headers.Builder()
             .add("Authorization", "Bearer $apiKey")
             .add("Accept", "application/json")
@@ -380,6 +387,7 @@ class OpenAiCompatibleTranslator(
                 existingGlossary = existingGlossary.takeIf { it.isNotEmpty() },
             ),
         )
+        val thinkingConfig = resolveThinkingConfig(endpointUrl = endpointUrl, model = model)
         val requestPayload = ChatCompletionRequest(
             model = model,
             temperature = 0.1,
@@ -393,6 +401,7 @@ class OpenAiCompatibleTranslator(
                     content = userPayload,
                 ),
             ),
+            thinking = thinkingConfig,
         )
 
         debugLogger?.info(STAGE) {
@@ -406,7 +415,7 @@ class OpenAiCompatibleTranslator(
                 .add("Authorization", "Bearer $apiKey")
                 .add("Accept", "application/json")
                 .build(),
-            body = json.encodeToString(requestPayload).toRequestBody(jsonMime),
+            body = requestJson.encodeToString(requestPayload).toRequestBody(jsonMime),
             cache = CacheControl.FORCE_NETWORK,
         )
 
@@ -779,10 +788,16 @@ class OpenAiCompatibleTranslator(
     )
 
     @Serializable
+    internal data class ThinkingConfig(
+        val type: String,
+    )
+
+    @Serializable
     private data class ChatCompletionRequest(
         val model: String,
         val messages: List<ChatMessage>,
-        val temperature: Double = 0.2,
+        val temperature: Double,
+        val thinking: ThinkingConfig? = null,
     )
 
     @Serializable
@@ -951,6 +966,19 @@ class OpenAiCompatibleTranslator(
                 withoutCompletions
             } else {
                 "$withoutCompletions/models"
+            }
+        }
+
+        internal fun resolveThinkingConfig(
+            endpointUrl: String,
+            model: String,
+        ): ThinkingConfig? {
+            val host = endpointUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return null
+            val isDeepSeekHost = host == "api.deepseek.com" || host.endsWith(".deepseek.com")
+            return if (isDeepSeekHost && !model.contains("reasoner", ignoreCase = true)) {
+                ThinkingConfig(type = "disabled")
+            } else {
+                null
             }
         }
 

@@ -159,7 +159,12 @@ class CanvasTypesetter(
     ) {
         if (backingStyle == BackingStyle.FLOATING_STROKE_ONLY) return
 
-        val pad = min(rect.width(), rect.height()) * 0.06f
+        val padRatio = if (backingStyle == BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE) {
+            SOFT_BACKING_PADDING_RATIO
+        } else {
+            SOLID_BACKING_PADDING_RATIO
+        }
+        val pad = min(rect.width(), rect.height()) * padRatio
         val padded = RectF(
             (rect.left - pad).coerceAtLeast(0f),
             (rect.top - pad).coerceAtLeast(0f),
@@ -180,7 +185,7 @@ class CanvasTypesetter(
                 }
             }
             BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE -> {
-                backingPaint.color = TypesetterLayout.withAlpha(sample.dominantColor, 185)
+                backingPaint.color = TypesetterLayout.withAlpha(sample.dominantColor, SOFT_BACKING_ALPHA)
                 val cornerRadius = min(padded.width(), padded.height()) * 0.18f
                 canvas.drawRoundRect(padded, cornerRadius, cornerRadius, backingPaint)
             }
@@ -312,5 +317,11 @@ class CanvasTypesetter(
             }
             canvas.drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
         }
+    }
+
+    companion object {
+        private const val SOLID_BACKING_PADDING_RATIO = 0.06f
+        private const val SOFT_BACKING_PADDING_RATIO = 0.08f
+        private const val SOFT_BACKING_ALPHA = 242
     }
 }

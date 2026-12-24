@@ -16,10 +16,12 @@ internal object MangaOcrPostProcessor {
     const val MAX_DECODE_TOKENS = 128
     const val MAX_IDENTICAL_REPEAT = 6
 
-    const val MIN_FREE_TEXT_OCR_PROB = 0.80f
     const val MIN_BUBBLE_TEXT_OCR_PROB = 0.45f
-    const val JOINT_FREE_TEXT_MIN_DET_SCORE = 0.65f
-    const val JOINT_FREE_TEXT_MIN_OCR_PROB = 0.85f
+    const val HIGH_DET_FREE_TEXT_SCORE = 0.80f
+    const val MID_DET_FREE_TEXT_SCORE = 0.65f
+    const val MIN_HIGH_DET_FREE_TEXT_OCR_PROB = 0.65f
+    const val MIN_MID_DET_FREE_TEXT_OCR_PROB = 0.80f
+    const val MIN_LOW_DET_FREE_TEXT_OCR_PROB = 0.85f
     const val HIGH_CONFIDENCE_LONG_FREE_TEXT_PROB = 0.88f
     const val MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN = 45
     const val MIN_HALLUCINATION_ASCII_LETTERS = 10
@@ -218,15 +220,12 @@ internal object MangaOcrPostProcessor {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
 
-        val minProb = if (isFreeText) MIN_FREE_TEXT_OCR_PROB else MIN_BUBBLE_TEXT_OCR_PROB
-        if (avgTokenProb < minProb) return true
-        if (
-            isFreeText &&
-            detScore < JOINT_FREE_TEXT_MIN_DET_SCORE &&
-            avgTokenProb < JOINT_FREE_TEXT_MIN_OCR_PROB
-        ) {
-            return true
+        val minProb = if (isFreeText) {
+            minFreeTextOcrProb(detScore)
+        } else {
+            MIN_BUBBLE_TEXT_OCR_PROB
         }
+        if (avgTokenProb < minProb) return true
 
         if (URL_HALLUCINATION_REGEX.containsMatchIn(trimmed)) return true
 
@@ -267,6 +266,14 @@ internal object MangaOcrPostProcessor {
         }
 
         return false
+    }
+
+    internal fun minFreeTextOcrProb(detScore: Float): Float {
+        return when {
+            detScore >= HIGH_DET_FREE_TEXT_SCORE -> MIN_HIGH_DET_FREE_TEXT_OCR_PROB
+            detScore >= MID_DET_FREE_TEXT_SCORE -> MIN_MID_DET_FREE_TEXT_OCR_PROB
+            else -> MIN_LOW_DET_FREE_TEXT_OCR_PROB
+        }
     }
 
     /**

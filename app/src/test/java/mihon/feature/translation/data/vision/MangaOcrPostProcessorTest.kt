@@ -195,37 +195,58 @@ class MangaOcrPostProcessorTest {
     }
 
     @Test
-    fun `field-calibrated det and ocr joint gate blocks leaked free-text hallucinations while keeping real lines`() {
-        // Free-text below raised 0.80 OCR threshold is rejected even with strong detection score
+    fun `3-tier 2D det and ocr gate rescues furigana dialogue while blocking border hallucinations`() {
+        // Tier 1 (detScore >= 0.80 -> min ocr 0.65): rescues genuine furigana dialogue (det=0.94, ocr=0.78)
         MangaOcrPostProcessor.isLikelyHallucination(
-            text = "謎の背景模様",
-            avgTokenProb = 0.73f,
+            text = "鬼舞辻無惨が言ってたように…",
+            avgTokenProb = 0.78f,
             isFreeText = true,
-            detScore = 0.88f,
-        ) shouldBe true
-
-        // Weak detection (< 0.65) combined with sub-0.85 OCR on text_free is rejected by joint gate
-        MangaOcrPostProcessor.isLikelyHallucination(
-            text = "カーテンのシワ",
-            avgTokenProb = 0.83f,
-            isFreeText = true,
-            detScore = 0.57f,
-        ) shouldBe true
-
-        // Real unbubbled dialogue with ocr >= 0.92 passes even when detector confidence is modest (0.55)
-        MangaOcrPostProcessor.isLikelyHallucination(
-            text = "……隣かぁ",
-            avgTokenProb = 0.92f,
-            isFreeText = true,
-            detScore = 0.55f,
+            detScore = 0.94f,
         ) shouldBe false
 
-        // Strong detector confidence (>= 0.65) with ocr >= 0.80 also passes
+        // Tier 2 (0.65 <= detScore < 0.80 -> min ocr 0.80): blocks 0.76, allows 0.82
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "謎の背景模様",
+            avgTokenProb = 0.76f,
+            isFreeText = true,
+            detScore = 0.72f,
+        ) shouldBe true
+
         MangaOcrPostProcessor.isLikelyHallucination(
             text = "ブラが…",
             avgTokenProb = 0.82f,
             isFreeText = true,
             detScore = 0.78f,
+        ) shouldBe false
+
+        // Tier 3 (detScore < 0.65 -> min ocr 0.85): keeps all curtain/border hallucinations dead
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "カーテンのシワA",
+            avgTokenProb = 0.71f,
+            isFreeText = true,
+            detScore = 0.57f,
+        ) shouldBe true
+
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "カーテンのシワB",
+            avgTokenProb = 0.73f,
+            isFreeText = true,
+            detScore = 0.43f,
+        ) shouldBe true
+
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "カーテンのシワC",
+            avgTokenProb = 0.83f,
+            isFreeText = true,
+            detScore = 0.57f,
+        ) shouldBe true
+
+        // Crisp real unbubbled dialogue (ocr >= 0.85) passes even at modest detScore (0.55)
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = "……隣かぁ",
+            avgTokenProb = 0.92f,
+            isFreeText = true,
+            detScore = 0.55f,
         ) shouldBe false
     }
 }

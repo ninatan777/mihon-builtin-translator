@@ -3,6 +3,7 @@ package mihon.feature.translation.data.translator
 import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -375,5 +376,38 @@ class OpenAiCompatibleTranslatorTest {
                 .exceptionOrNull()
                 .shouldBeInstanceOf<TranslationFailure.Unknown>()
             notFoundErr.statusCode shouldBe 404
+        }
+
+    @Test
+    fun `disables thinking chain on DeepSeek non-reasoner models and omits field elsewhere`() =
+        runTest {
+            suspend fun captureRequestJson(baseUrl: String, model: String): String {
+                var bodyText = ""
+                val prefs = createPreferences(baseUrl = baseUrl, model = model)
+                val translator = translatorWithInterceptor(prefs) { req ->
+                    val buf = Buffer()
+                    req.body?.writeTo(buf)
+                    bodyText = buf.readUtf8()
+                    jsonResponse(
+                        req,
+                        200,
+                        """{"model":"$model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"你好\"}]}"}}]}""",
+                    )
+                }
+                val _ = translator.translatePage(sampleBlocks().take(1), TranslationContext())
+                return bodyText
+            }
+
+            // 1) api.deepseek.com + deepseek-flash -> includes "thinking":{"type":"disabled"}
+            val flashBody = captureRequestJson("https://api.deepseek.com/v1", "deepseek-flash")
+            flashBody shouldContain """"thinking":{"type":"disabled"}"""
+
+            // 2) api.deepseek.com + deepseek-reasoner -> omits "thinking"
+            val reasonerBody = captureRequestJson("https://api.deepseek.com/v1", "deepseek-reasoner")
+            reasonerBody shouldNotContain """"thinking""""
+
+            // 3) Non-DeepSeek OpenAI-compatible gateway -> omits "thinking" so strict schemas never reject
+            val otherGatewayBody = captureRequestJson("https://openrouter.ai/api/v1", "deepseek-flash")
+            otherGatewayBody shouldNotContain """"thinking""""
         }
 }
