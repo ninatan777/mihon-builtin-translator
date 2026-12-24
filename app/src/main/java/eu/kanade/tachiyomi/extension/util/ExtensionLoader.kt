@@ -46,12 +46,13 @@ internal object ExtensionLoader {
     private const val EXTENSION_FEATURE = "tachiyomi.extension"
     private const val METADATA_SOURCE_CLASS = "tachiyomi.extension.class"
     private const val METADATA_SOURCE_FACTORY = "tachiyomi.extension.factory"
+    private const val METADATA_NSFW = "tachiyomi.extension.nsfw"
 
     private const val METADATA_NAME = "tachiyomix.name"
     private const val METADATA_EXTENSION_LIB = "tachiyomix.extensionLib"
     private const val METADATA_CONTENT_WARNING = "tachiyomix.contentWarning"
 
-    val SUPPORTED_LIB_VERSIONS = listOf(1.6)
+    val SUPPORTED_LIB_VERSIONS = listOf(1.4, 1.6)
 
     @Suppress("DEPRECATION")
     private val PACKAGE_FLAGS = PackageManager.GET_CONFIGURATIONS or
@@ -301,20 +302,34 @@ internal object ExtensionLoader {
         applyContentWarningsToInstalled: Boolean,
         alreadyLoaded: Extension.Loaded? = null,
     ): Extension.Installed {
+        val pkgManager = context.packageManager
         val pkgInfo = extensionInfo.packageInfo
         val appInfo = pkgInfo.applicationInfo
         val metaData = appInfo?.metaData
         val pkgName = pkgInfo.packageName
 
-        val extName = metaData?.getString(METADATA_NAME) ?: pkgName
+        val rawMetadataName = metaData?.getString(METADATA_NAME)
+        val extName = resolveExtensionName(
+            metadataName = rawMetadataName,
+            applicationLabel = if (rawMetadataName == null && appInfo != null) {
+                pkgManager.getApplicationLabel(appInfo).toString()
+            } else {
+                null
+            },
+            pkgName = pkgName,
+        )
         val versionName = pkgInfo.versionName
         val versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
         val signatures = getSignatures(pkgInfo).orEmpty()
         val store = stores.firstOrNull { it.signingKey in signatures }
-        val contentWarning = when (metaData?.getInt(METADATA_CONTENT_WARNING)) {
-            1 -> ContentWarning.MIXED
-            2 -> ContentWarning.NSFW
-            else -> ContentWarning.SAFE
+        val contentWarning = if (metaData == null) {
+            ContentWarning.SAFE
+        } else {
+            resolveContentWarning(
+                hasContentWarningKey = metaData.containsKey(METADATA_CONTENT_WARNING),
+                contentWarningValue = metaData.getInt(METADATA_CONTENT_WARNING),
+                legacyNsfwValue = metaData.getInt(METADATA_NSFW),
+            )
         }
 
         fun notLoaded(
@@ -344,10 +359,10 @@ internal object ExtensionLoader {
         }
 
         // Validate lib version
-        val libVersion = metaData.getFloat(METADATA_EXTENSION_LIB)
-            .takeUnless { it == 0.0f }
-            ?.toString()
-            ?.toDouble()
+        val libVersion = resolveLibVersion(
+            metadataExtensionLib = metaData.getFloat(METADATA_EXTENSION_LIB),
+            versionName = versionName,
+        )
         if (libVersion == null || libVersion !in SUPPORTED_LIB_VERSIONS) {
             logcat(LogPriority.WARN) {
                 "Lib version is $libVersion, while only version(s) ${SUPPORTED_LIB_VERSIONS.joinToString()} are supported"
@@ -503,6 +518,43 @@ internal object ExtensionLoader {
         if (publicSourceDir == null) {
             publicSourceDir = apkPath
         }
+    }
+
+    internal fun resolveExtensionName(
+        metadataName: String?,
+        applicationLabel: String?,
+        pkgName: String,
+    ): String {
+        return metadataName
+            ?: applicationLabel?.substringAfter("Tachiyomi: ")
+            ?: pkgName
+    }
+
+    internal fun resolveContentWarning(
+        hasContentWarningKey: Boolean,
+        contentWarningValue: Int,
+        legacyNsfwValue: Int,
+    ): ContentWarning {
+        return when {
+            hasContentWarningKey -> when (contentWarningValue) {
+                1 -> ContentWarning.MIXED
+                2 -> ContentWarning.NSFW
+                else -> ContentWarning.SAFE
+            }
+            legacyNsfwValue == 1 -> ContentWarning.NSFW
+            else -> ContentWarning.SAFE
+        }
+    }
+
+    internal fun resolveLibVersion(
+        metadataExtensionLib: Float,
+        versionName: String,
+    ): Double? {
+        return metadataExtensionLib
+            .takeUnless { it == 0.0f }
+            ?.toString()
+            ?.toDouble()
+            ?: versionName.substringBeforeLast('.').toDoubleOrNull()
     }
 
     private data class ExtensionInfo(
