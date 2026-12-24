@@ -52,6 +52,7 @@ kotlinx-datetime = "0.8.0"
 kotlinx-serialization = "1.13.0"
 ktlint = "1.8.0"
 leakCanary = "2.14"
+llamacpp-kotlin = "0.5.3"
 logcat = "0.4"
 markdown = "0.46.0"
 material = "1.14.0"
@@ -162,6 +163,7 @@ kotlinx-serialization-protobuf = { module = "org.jetbrains.kotlinx:kotlinx-seria
 ktlint-bom = { module = "com.pinterest.ktlint:ktlint-bom", version.ref = "ktlint" }
 leakCanary-core = { module = "com.squareup.leakcanary:leakcanary-android", version.ref = "leakCanary" }
 leakCanary-plumber = { module = "com.squareup.leakcanary:plumber-android", version.ref = "leakCanary" }
+llamacpp-kotlin = { module = "io.github.ljcamargo:llamacpp-kotlin", version.ref = "llamacpp-kotlin" }
 logcat = { module = "com.squareup.logcat:logcat", version.ref = "logcat" }
 markdown-coil = { module = "com.mikepenz:multiplatform-markdown-renderer-coil3", version.ref = "markdown" }
 markdown-core = { module = "com.mikepenz:multiplatform-markdown-renderer", version.ref = "markdown" }

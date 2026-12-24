@@ -80,7 +80,9 @@ import mihon.feature.translation.data.model.ModelErrorKind
 import mihon.feature.translation.data.model.ModelInstallState
 import mihon.feature.translation.data.model.TranslationModelId
 import mihon.feature.translation.data.model.TranslationModelManager
+import mihon.feature.translation.data.translator.LocalLlamaTranslator
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
+import mihon.feature.translation.domain.model.ContentFilterFallbackStrategy
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TranslationCacheAutoCleanPolicy
 import mihon.feature.translation.domain.model.TranslationEngineMode
@@ -116,6 +118,7 @@ data object SettingsTranslationScreen : SearchableSettings {
         val translationCache = remember { graph.translationCache }
         val modelManager = remember { graph.translationModelManager }
         val cloudTranslator = remember { graph.openAiCompatibleTranslator }
+        val localTranslator = remember { graph.localLlamaTranslator }
         val debugLogger = remember { graph.translationDebugLogger }
         val getLibraryManga = remember { graph.getLibraryManga }
         val getManga = remember { graph.getManga }
@@ -165,6 +168,18 @@ data object SettingsTranslationScreen : SearchableSettings {
             )
             add(
                 Preference.PreferenceItem.ListPreference(
+                    preference = translationPreferences.contentFilterFallbackStrategy,
+                    entries = mapOf(
+                        ContentFilterFallbackStrategy.SMART_SPLIT_HYBRID to
+                            stringResource(MR.strings.pref_translation_fallback_smart_split),
+                        ContentFilterFallbackStrategy.WHOLE_PAGE_LOCAL to
+                            stringResource(MR.strings.pref_translation_fallback_whole_page),
+                    ),
+                    title = stringResource(MR.strings.pref_translation_fallback_strategy),
+                ),
+            )
+            add(
+                Preference.PreferenceItem.ListPreference(
                     preference = translationPreferences.translationStyle,
                     entries = mapOf(
                         TranslationStyle.NATURAL to stringResource(MR.strings.pref_translation_style_natural),
@@ -201,6 +216,7 @@ data object SettingsTranslationScreen : SearchableSettings {
                     translationPreferences = translationPreferences,
                     translationCache = translationCache,
                     modelManager = modelManager,
+                    localTranslator = localTranslator,
                     getLibraryManga = getLibraryManga,
                     getManga = getManga,
                 ),
@@ -375,6 +391,7 @@ data object SettingsTranslationScreen : SearchableSettings {
         translationPreferences: TranslationPreferences,
         translationCache: TranslationCache,
         modelManager: TranslationModelManager,
+        localTranslator: LocalLlamaTranslator,
         getLibraryManga: GetLibraryManga,
         getManga: GetManga,
     ): Preference.PreferenceGroup {
@@ -548,7 +565,10 @@ data object SettingsTranslationScreen : SearchableSettings {
                 Preference.PreferenceItem.CustomPreference(
                     title = modelsTitle,
                 ) {
-                    OnDeviceModelSlotsCard(modelManager = modelManager)
+                    OnDeviceModelSlotsCard(
+                        modelManager = modelManager,
+                        localTranslator = localTranslator,
+                    )
                 },
             ),
         )
@@ -853,13 +873,23 @@ private fun MirrorOptionRow(
     }
 }
 
+private sealed interface LocalModelTestState {
+    data object Idle : LocalModelTestState
+    data object Testing : LocalModelTestState
+    data class Success(val result: LocalLlamaTranslator.TestLocalModelResult) : LocalModelTestState
+    data class Failure(val error: Throwable) : LocalModelTestState
+}
+
 @Composable
 private fun OnDeviceModelSlotsCard(
     modelManager: TranslationModelManager,
+    localTranslator: LocalLlamaTranslator,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val modelStates by modelManager.states.collectAsState()
+    val isSakuraLoadedInMemory by localTranslator.isLoadedInMemory.collectAsState()
+    var localTestState by remember { mutableStateOf<LocalModelTestState>(LocalModelTestState.Idle) }
 
     var pendingImportModelId by remember { mutableStateOf<TranslationModelId?>(null) }
     val importModelLauncher = rememberLauncherForActivityResult(
@@ -872,22 +902,22 @@ private fun OnDeviceModelSlotsCard(
         }
     }
 
-    val allEntries = TranslationModelId.entries
-    val installedCount = allEntries.count { modelStates[it] is ModelInstallState.Installed }
-    val allInstalled = installedCount == allEntries.size
-    val anyActiveDownload = allEntries.any { id ->
+    val m2Entries = TranslationModelId.M2_VISION_MODELS
+    val installedCount = m2Entries.count { modelStates[it] is ModelInstallState.Installed }
+    val allInstalled = installedCount == m2Entries.size
+    val anyActiveDownload = m2Entries.any { id ->
         val state = modelStates[id]
         state is ModelInstallState.Downloading || state is ModelInstallState.Verifying
     }
 
-    val totalSuiteBytes = allEntries.sumOf { id ->
+    val totalSuiteBytes = m2Entries.sumOf { id ->
         when (val state = modelStates[id]) {
             is ModelInstallState.Installed -> state.fileSizeBytes
             is ModelInstallState.Downloading -> state.totalBytes.takeIf { it > 0L } ?: id.expectedBytes
             else -> id.expectedBytes
         }
     }
-    val completedSuiteBytes = allEntries.sumOf { id ->
+    val completedSuiteBytes = m2Entries.sumOf { id ->
         when (val state = modelStates[id]) {
             is ModelInstallState.Installed -> state.fileSizeBytes
             is ModelInstallState.Downloading -> state.downloadedBytes
@@ -895,9 +925,13 @@ private fun OnDeviceModelSlotsCard(
             else -> 0L
         }
     }
-    val remainingBytes = allEntries.sumOf { id ->
+    val remainingBytes = m2Entries.sumOf { id ->
         if (modelStates[id] is ModelInstallState.Installed) 0L else id.expectedBytes
     }
+
+    val sakuraId = TranslationModelId.LOCAL_LLM_SAKURA_1_5B
+    val sakuraState = modelStates[sakuraId] ?: ModelInstallState.NotInstalled
+    val isSakuraInstalled = sakuraState is ModelInstallState.Installed
 
     OutlinedCard(
         modifier = Modifier
@@ -931,7 +965,7 @@ private fun OnDeviceModelSlotsCard(
                     else -> stringResource(
                         MR.strings.pref_translation_model_m2_partial,
                         installedCount,
-                        allEntries.size,
+                        m2Entries.size,
                         formatBytes(context, TranslationModelId.TOTAL_M2_SUITE_BYTES),
                     )
                 }
@@ -976,7 +1010,7 @@ private fun OnDeviceModelSlotsCard(
                 }
             }
 
-            allEntries.forEach { modelId ->
+            m2Entries.forEach { modelId ->
                 HorizontalDivider()
                 OnDeviceModelRow(
                     modelId = modelId,
@@ -998,7 +1032,7 @@ private fun OnDeviceModelSlotsCard(
             }
 
             HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(MR.strings.pref_translation_model_m3_title),
                     style = MaterialTheme.typography.titleSmall,
@@ -1008,6 +1042,103 @@ private fun OnDeviceModelSlotsCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                OnDeviceModelRow(
+                    modelId = sakuraId,
+                    state = sakuraState,
+                    onDownload = {
+                        val _ = modelManager.downloadModel(sakuraId)
+                    },
+                    onCancel = { modelManager.cancelDownload(sakuraId) },
+                    onImport = {
+                        pendingImportModelId = sakuraId
+                        importModelLauncher.launchOrToast(context, arrayOf("*/*"))
+                    },
+                    onDelete = {
+                        scope.launch {
+                            localTranslator.unloadNow()
+                            modelManager.deleteModel(sakuraId)
+                            localTestState = LocalModelTestState.Idle
+                        }
+                    },
+                )
+
+                if (isSakuraInstalled) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilledTonalButton(
+                            enabled = localTestState !is LocalModelTestState.Testing,
+                            onClick = {
+                                if (localTestState is LocalModelTestState.Testing) return@FilledTonalButton
+                                localTestState = LocalModelTestState.Testing
+                                scope.launch {
+                                    val outcome = localTranslator.testLocalModel()
+                                    localTestState = outcome.fold(
+                                        onSuccess = { LocalModelTestState.Success(it) },
+                                        onFailure = { LocalModelTestState.Failure(it) },
+                                    )
+                                }
+                            },
+                        ) {
+                            Text(stringResource(MR.strings.pref_translation_test_local_model))
+                        }
+                        if (isSakuraLoadedInMemory) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        localTranslator.unloadNow()
+                                        context.toast(MR.strings.pref_translation_model_unloaded_toast)
+                                    }
+                                },
+                            ) {
+                                Text(stringResource(MR.strings.pref_translation_model_action_unload))
+                            }
+                        }
+                    }
+
+                    when (val testState = localTestState) {
+                        LocalModelTestState.Idle -> Unit
+                        LocalModelTestState.Testing -> {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Text(
+                                    text = stringResource(MR.strings.pref_translation_test_local_testing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        is LocalModelTestState.Success -> {
+                            Text(
+                                text = stringResource(
+                                    MR.strings.pref_translation_test_local_success,
+                                    testState.result.latencyMs,
+                                    testState.result.translatedSample,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        is LocalModelTestState.Failure -> {
+                            Text(
+                                text = stringResource(
+                                    MR.strings.pref_translation_test_local_failed,
+                                    formatTranslationFailure(testState.error),
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1028,6 +1159,7 @@ private fun OnDeviceModelRow(
         TranslationModelId.OCR_ENCODER -> stringResource(MR.strings.pref_translation_model_ocr_encoder_name)
         TranslationModelId.OCR_DECODER -> stringResource(MR.strings.pref_translation_model_ocr_decoder_name)
         TranslationModelId.OCR_VOCAB -> stringResource(MR.strings.pref_translation_model_ocr_vocab_name)
+        TranslationModelId.LOCAL_LLM_SAKURA_1_5B -> stringResource(MR.strings.pref_translation_model_sakura_name)
     }
 
     val statusText = when (state) {

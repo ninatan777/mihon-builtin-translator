@@ -3,18 +3,29 @@ package mihon.feature.translation.data.vision
 import mihon.feature.translation.domain.model.TextBlock
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
- * Pure JVM post-OCR classifier that distinguishes unbubbled narration/monologue/dialogue
- * from true manga sound effects (SFX) among detector `text_free` candidates.
+ * Pure JVM post-OCR 3-layer classifier that distinguishes dialogue/monologue/narration
+ * from stylized hand-drawn sound effects (SFX) and short vocalizations.
  */
 internal object SfxTextClassifier {
 
     const val MIN_DIALOGUE_CORE_CHARS = 6
     const val NEIGHBOR_DISTANCE_FACTOR = 1.8f
 
+    const val GIANT_SFX_MAX_CORE_LEN = 5
+    const val GIANT_SFX_MAX_KANJI = 1
+    const val GIANT_SFX_FREE_TEXT_PAGE_WIDTH_RATIO = 0.11f
+    const val GIANT_SFX_BUBBLE_PAGE_WIDTH_RATIO = 0.16f
+
+    const val DISTORTED_BUBBLE_SFX_OCR_CONFIDENCE_LIMIT = 0.72f
+    const val DISTORTED_BUBBLE_SFX_MAX_CORE_LEN = 6
+
+    // Exclamation and question marks (!/！/?/？) are intentionally excluded so stylized SFX
+    // like "ゴッ!!" or "ドーン！？" are never promoted to dialogue in `text_free`.
     private val SENTENCE_OR_CLAUSE_PUNCTUATION = setOf(
-        '。', '、', '，', '？', '！', '?', '!',
+        '。', '、', '，',
         '「', '」', '『', '』', '（', '）', '(', ')',
     )
 
@@ -68,7 +79,11 @@ internal object SfxTextClassifier {
         val retainedSfxCount: Int,
     )
 
-    fun reclassifyBlocks(blocks: List<TextBlock>): ClassificationResult {
+    fun reclassifyBlocks(
+        blocks: List<TextBlock>,
+        pageWidth: Int = 0,
+        pageHeight: Int = 0,
+    ): ClassificationResult {
         if (blocks.isEmpty()) {
             return ClassificationResult(
                 blocks = emptyList(),
@@ -79,23 +94,28 @@ internal object SfxTextClassifier {
         }
 
         val initialFreeFlags = BooleanArray(blocks.size) { idx -> blocks[idx].isSfx }
+        val hardStylizedSfxFlags = BooleanArray(blocks.size)
         val currentSfxFlags = BooleanArray(blocks.size) { idx ->
             val block = blocks[idx]
-            if (!block.isSfx) {
+            if (isGiantArtSfx(block, initialIsFree = block.isSfx, pageWidth = pageWidth, pageHeight = pageHeight) ||
+                isDistortedBurstBubbleSfx(block)
+            ) {
+                hardStylizedSfxFlags[idx] = true
+                true
+            } else if (!block.isSfx) {
                 false
             } else {
                 classifyIsSfx(initialIsSfx = true, ocrText = block.originalText)
             }
         }
 
-        // Spatial neighbor pass: promote short adjacent unbubbled dialogue continuation columns
-        // (e.g. a second column next to an already-promoted `text_free` monologue) without promoting
-        // pure-katakana sound effects drawn beside a character.
+        // Spatial neighbor pass: rescue short adjacent unbubbled dialogue continuation columns
+        // unless locked as giant/distorted stylized SFX or pure-katakana SFX.
         var changed = true
         while (changed) {
             changed = false
             for (i in blocks.indices) {
-                if (!currentSfxFlags[i]) continue
+                if (!currentSfxFlags[i] || hardStylizedSfxFlags[i] || !initialFreeFlags[i]) continue
                 val candidate = blocks[i]
                 if (!isEligibleForNeighborPromotion(candidate.originalText)) continue
 
@@ -116,11 +136,11 @@ internal object SfxTextClassifier {
         var promotedFreeDialogue = 0
         var retainedSfx = 0
         val updated = blocks.mapIndexed { idx, block ->
-            if (!initialFreeFlags[idx]) {
-                bubbleDialogue++
-                block
-            } else if (currentSfxFlags[idx]) {
+            if (currentSfxFlags[idx]) {
                 retainedSfx++
+                if (block.isSfx) block else block.copy(isSfx = true)
+            } else if (!initialFreeFlags[idx]) {
+                bubbleDialogue++
                 block
             } else {
                 promotedFreeDialogue++
@@ -137,13 +157,14 @@ internal object SfxTextClassifier {
     }
 
     /**
-     * Classifies whether a block is a true sound effect after OCR text is available:
-     * - Bubbled text (`!initialIsSfx`) is always dialogue (`false`).
-     * - Unbubbled `text_free` (`initialIsSfx`) is promoted to dialogue/narration (`false`) when [ocrText]
-     *   contains any CJK ideograph (Kanji), has at least [MIN_DIALOGUE_CORE_CHARS] non-punctuation/non-whitespace
-     *   core characters, includes sentence/clause punctuation (`。`, `、`, `？`, `！`, `?`, `!`, `「`, `」`, etc.),
-     *   or combines a Katakana word stem with a grammatical Hiragana particle/ending (e.g. `ブラが…`, `パンツを`).
-     * - Short pure-kana / katakana / symbol strings without Kanji or grammatical particles remain `true` (SFX).
+     * Layer 1 (`text_free` lexical & script rule):
+     * - Bubbled text (`!initialIsSfx`) defaults to dialogue (`false`) before Layer 2/3 geometric/confidence checks.
+     * - Unbubbled `text_free` (`initialIsSfx`) that consists purely of Katakana + punctuation/symbols/exclamation/
+     *   wave/prolonged marks (0 Kanji, 0 Hiragana) ALWAYS stays `true` (SFX, e.g. `ゴッ!!`, `ドドドドドド！！`).
+     * - Unbubbled `text_free` is promoted to dialogue (`false`) when [ocrText] contains any CJK ideograph (Kanji),
+     *   includes clause/quote punctuation (`。`, `、`, `「`, `」`, etc.), combines a Katakana stem with a grammatical
+     *   Hiragana particle/ending (e.g. `ブラが…`, `パンツを`), or has >= [MIN_DIALOGUE_CORE_CHARS] non-pure-Katakana
+     *   core characters.
      */
     fun classifyIsSfx(initialIsSfx: Boolean, ocrText: String): Boolean {
         if (!initialIsSfx) return false
@@ -152,6 +173,7 @@ internal object SfxTextClassifier {
 
         var coreCharCount = 0
         var seenKatakanaStem = false
+        var hasNonKatakanaCoreChar = false
 
         for (ch in trimmed) {
             if (isCjkIdeograph(ch)) return false
@@ -163,10 +185,72 @@ internal object SfxTextClassifier {
             }
             if (ch.isLetterOrDigit()) {
                 coreCharCount++
-                if (coreCharCount >= MIN_DIALOGUE_CORE_CHARS) return false
+                if (!isAnyKatakanaLetter(ch)) {
+                    hasNonKatakanaCoreChar = true
+                }
             }
         }
-        return true
+
+        // L1: pure Katakana + punctuation/prolonged marks in `text_free` ALWAYS stays SFX regardless of length
+        if (!hasNonKatakanaCoreChar) return true
+
+        return coreCharCount < MIN_DIALOGUE_CORE_CHARS
+    }
+
+    /**
+     * Layer 2 (giant hand-drawn art SFX): detects oversized decorative sound effects across both `text_free`
+     * (`>= 0.11 * pageWidth`) and `text_bubble` (`>= 0.16 * pageWidth`).
+     */
+    internal fun isGiantArtSfx(
+        block: TextBlock,
+        initialIsFree: Boolean = block.isSfx,
+        pageWidth: Int,
+        pageHeight: Int = 0,
+    ): Boolean {
+        if (pageWidth <= 0 || pageHeight < 0) return false
+        val stats = countTextStats(block.originalText)
+        if (stats.coreLen == 0 || stats.coreLen > GIANT_SFX_MAX_CORE_LEN) return false
+        if (stats.kanjiCount > GIANT_SFX_MAX_KANJI) return false
+
+        val minDim = min(block.width, block.height)
+        val perCharScale = sqrt((block.area / max(1, stats.coreLen).toFloat()).toDouble()).toFloat()
+        val glyphScale = max(minDim, perCharScale)
+        val thresholdRatio = if (initialIsFree) {
+            GIANT_SFX_FREE_TEXT_PAGE_WIDTH_RATIO
+        } else {
+            GIANT_SFX_BUBBLE_PAGE_WIDTH_RATIO
+        }
+        return glyphScale >= thresholdRatio * pageWidth.toFloat()
+    }
+
+    /**
+     * Layer 3 (distorted spiky/burst-bubble SFX): catches stylized hand-drawn SFX inside burst bubbles
+     * where Manga-OCR confidence is low (`< 0.72`), there is 0 Kanji, and core length is `<= 6`.
+     */
+    internal fun isDistortedBurstBubbleSfx(block: TextBlock): Boolean {
+        if (block.ocrConfidence >= DISTORTED_BUBBLE_SFX_OCR_CONFIDENCE_LIMIT) return false
+        val stats = countTextStats(block.originalText)
+        if (stats.coreLen == 0 || stats.coreLen > DISTORTED_BUBBLE_SFX_MAX_CORE_LEN) return false
+        return stats.kanjiCount == 0
+    }
+
+    private data class TextCoreStats(
+        val coreLen: Int,
+        val kanjiCount: Int,
+    )
+
+    private fun countTextStats(text: String): TextCoreStats {
+        var coreLen = 0
+        var kanjiCount = 0
+        for (ch in text) {
+            if (isCjkIdeograph(ch)) {
+                kanjiCount++
+                coreLen++
+            } else if (ch.isLetterOrDigit() && ch != 'ー') {
+                coreLen++
+            }
+        }
+        return TextCoreStats(coreLen = coreLen, kanjiCount = kanjiCount)
     }
 
     private fun isEligibleForNeighborPromotion(ocrText: String): Boolean {
@@ -196,6 +280,10 @@ internal object SfxTextClassifier {
 
     private fun isKatakanaStemChar(ch: Char): Boolean {
         return ch in '\u30A1'..'\u30FA' && ch != 'ッ'
+    }
+
+    private fun isAnyKatakanaLetter(ch: Char): Boolean {
+        return ch in '\u30A1'..'\u30FA' || ch == 'ー'
     }
 
     /**
@@ -244,9 +332,8 @@ internal object SfxTextClassifier {
 
         // Guard real Japanese dialogue words (while allowing breath sighs like "ふぅ" written with small 'ぅ')
         if (rawWithoutSokuon in REAL_WORD_EXCLUSIONS) return false
-        if (norm in REAL_WORD_EXCLUSIONS &&
-            !(hasSmallVowel && rawHiragana[0] in VOCAL_BREATH_STARTERS && norm == "ふう")
-        ) {
+        val isSmallVowelBreathFuu = hasSmallVowel && rawHiragana[0] in VOCAL_BREATH_STARTERS && norm == "ふう"
+        if (norm in REAL_WORD_EXCLUSIONS && !isSmallVowelBreathFuu) {
             return false
         }
 

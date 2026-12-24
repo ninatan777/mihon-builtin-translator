@@ -25,7 +25,7 @@ class SfxTextClassifierTest {
     }
 
     @Test
-    fun `promotes unbubbled kana sentences with 6 or more core chars or sentence punctuation to dialogue`() {
+    fun `promotes unbubbled kana sentences with 6 or more core chars or clause punctuation to dialogue`() {
         SfxTextClassifier.classifyIsSfx(
             initialIsSfx = true,
             ocrText = "すごい か…ぜ……ッ",
@@ -33,7 +33,7 @@ class SfxTextClassifierTest {
 
         SfxTextClassifier.classifyIsSfx(
             initialIsSfx = true,
-            ocrText = "えっ！？",
+            ocrText = "そう、だね",
         ) shouldBe false
 
         SfxTextClassifier.classifyIsSfx(
@@ -221,5 +221,74 @@ class SfxTextClassifierTest {
         for (dialogue in meaningfulDialogue) {
             SfxTextClassifier.isShortVocalizationOrRepeatedSound(dialogue) shouldBe false
         }
+    }
+
+    @Test
+    fun `3-layer stylized SFX filter catches pure-katakana exclamations giant art SFX and distorted burst bubbles`() {
+        // L1: pure katakana + !/！/?/？ in text_free ALWAYS stays SFX regardless of exclamation marks or length
+        SfxTextClassifier.classifyIsSfx(initialIsSfx = true, ocrText = "ゴッ!!") shouldBe true
+        SfxTextClassifier.classifyIsSfx(initialIsSfx = true, ocrText = "ゴッ！！") shouldBe true
+        SfxTextClassifier.classifyIsSfx(initialIsSfx = true, ocrText = "ドーン！？") shouldBe true
+        SfxTextClassifier.classifyIsSfx(initialIsSfx = true, ocrText = "ドドドドドド！！") shouldBe true
+
+        // L2 & L3 via reclassifyBlocks with pageWidth = 1000, pageHeight = 1500
+        val blocks = listOf(
+            // Giant 1-Kanji art SFX even when misdetected as text_bubble (min(w,h)=180 >= 0.16 * 1000)
+            TextBlock(
+                id = 1,
+                left = 100f,
+                top = 100f,
+                right = 280f,
+                bottom = 320f,
+                isVertical = true,
+                originalText = "轟！！",
+                ocrConfidence = 0.85f,
+                isSfx = false,
+            ),
+            // Giant text_free art SFX (min(w,h)=120 >= 0.11 * 1000)
+            TextBlock(
+                id = 2,
+                left = 350f,
+                top = 100f,
+                right = 470f,
+                bottom = 260f,
+                isVertical = true,
+                originalText = "ズンッ",
+                ocrConfidence = 0.90f,
+                isSfx = true,
+            ),
+            // L3: spiky burst-bubble SFX with distorted lettering (ocrConfidence 0.58 < 0.72, 0 Kanji, coreLen <= 6)
+            TextBlock(
+                id = 3,
+                left = 520f,
+                top = 120f,
+                right = 590f,
+                bottom = 240f,
+                isVertical = true,
+                originalText = "ガシャン！！",
+                ocrConfidence = 0.58f,
+                isSfx = false,
+            ),
+            // Normal crisp speech bubble (w=70 < 160, ocrConfidence=0.94 >= 0.72) -> stays dialogue!
+            TextBlock(
+                id = 4,
+                left = 680f,
+                top = 100f,
+                right = 750f,
+                bottom = 260f,
+                isVertical = true,
+                originalText = "なに！？",
+                ocrConfidence = 0.94f,
+                isSfx = false,
+            ),
+        )
+
+        val result = SfxTextClassifier.reclassifyBlocks(blocks, pageWidth = 1000, pageHeight = 1500)
+        result.blocks[0].isSfx shouldBe true
+        result.blocks[1].isSfx shouldBe true
+        result.blocks[2].isSfx shouldBe true
+        result.blocks[3].isSfx shouldBe false
+        result.bubbleDialogueCount shouldBe 1
+        result.retainedSfxCount shouldBe 3
     }
 }

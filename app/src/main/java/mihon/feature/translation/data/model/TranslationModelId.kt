@@ -8,6 +8,7 @@ enum class TranslationModelId(
     val localFileName: String,
     val expectedBytes: Long,
     val sha256: String?,
+    val isM2VisionModel: Boolean = true,
 ) {
     DETECTOR(
         repo = "ogkalu/comic-text-and-bubble-detector",
@@ -37,6 +38,14 @@ enum class TranslationModelId(
         expectedBytes = 24_072L,
         sha256 = null,
     ),
+    LOCAL_LLM_SAKURA_1_5B(
+        repo = "shing3232/Sakura-1.5B-Qwen2.5-v1.0-GGUF-IMX",
+        remoteFileName = "sakura-1.5b-qwen2.5-v1.0-Q5KS.gguf",
+        localFileName = "sakura-1.5b-qwen2.5-v1.0-Q5KS.gguf",
+        expectedBytes = 1_259_173_504L,
+        sha256 = "6722487146c594984e4d222cae0b926c9715ffff712afb5f348b603417c01680",
+        isM2VisionModel = false,
+    ),
     ;
 
     fun resolveDownloadUrl(mirrorBaseUrl: String): String {
@@ -46,6 +55,7 @@ enum class TranslationModelId(
     }
 
     companion object {
-        val TOTAL_M2_SUITE_BYTES: Long = entries.sumOf { it.expectedBytes }
+        val M2_VISION_MODELS: List<TranslationModelId> = entries.filter { it.isM2VisionModel }
+        val TOTAL_M2_SUITE_BYTES: Long = M2_VISION_MODELS.sumOf { it.expectedBytes }
     }
 }

@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import mihon.feature.translation.domain.model.ContentFilterFallbackStrategy
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TranslationCacheAutoCleanPolicy
 import mihon.feature.translation.domain.model.TranslationContext
@@ -50,6 +51,11 @@ class TranslationPreferences(
     val engineMode: Preference<TranslationEngineMode> = preferenceStore.getEnum(
         "translation_engine_mode",
         TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK,
+    )
+
+    val contentFilterFallbackStrategy: Preference<ContentFilterFallbackStrategy> = preferenceStore.getEnum(
+        "translation_content_filter_fallback_strategy",
+        ContentFilterFallbackStrategy.SMART_SPLIT_HYBRID,
     )
 
     val cloudBaseUrl: Preference<String> = preferenceStore.getString(
@@ -351,6 +357,10 @@ class TranslationPreferences(
             append('|')
             append(preserveVocals)
             append('|')
+            if (effectiveMode == TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK) {
+                append(contentFilterFallbackStrategy.get().name)
+                append('|')
+            }
             append(mangaTitle?.trim().orEmpty())
             append('|')
             append(normalizedGlossary)
@@ -438,7 +448,7 @@ class TranslationPreferences(
         const val OFFICIAL_HF_BASE_URL = "https://huggingface.co"
         const val DEFAULT_CACHE_MAX_SIZE_MB = 500
         val CACHE_SIZE_PRESETS_MB: List<Int> = listOf(0, 100, 250, 500, 1024, 2048)
-        const val CONFIG_CACHE_VERSION = "v4"
+        const val CONFIG_CACHE_VERSION = "v5"
         const val RENDER_CACHE_VERSION = "v4"
     }
 }

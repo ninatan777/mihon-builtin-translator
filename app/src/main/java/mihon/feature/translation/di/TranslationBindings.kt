@@ -17,7 +17,7 @@ import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.model.TranslationModelManager
 import mihon.feature.translation.data.translator.FallbackTranslator
-import mihon.feature.translation.data.translator.LocalFallbackTranslatorStub
+import mihon.feature.translation.data.translator.LocalLlamaTranslator
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.domain.engine.ImageTypesetter
 import mihon.feature.translation.domain.engine.OcrEngine
@@ -112,10 +112,24 @@ object TranslationBindings {
 
     @Provides
     @SingleIn(AppScope::class)
+    fun providesLocalLlamaTranslator(
+        modelManager: TranslationModelManager,
+        @AppCoroutineScope scope: CoroutineScope,
+        debugLogger: TranslationDebugLogger,
+    ): LocalLlamaTranslator {
+        return LocalLlamaTranslator(
+            modelManager = modelManager,
+            parentScope = scope,
+            debugLogger = debugLogger,
+        )
+    }
+
+    @Provides
+    @SingleIn(AppScope::class)
     fun providesFallbackTranslator(
         preferences: TranslationPreferences,
         cloudTranslator: OpenAiCompatibleTranslator,
-        localTranslator: LocalFallbackTranslatorStub,
+        localTranslator: LocalLlamaTranslator,
         debugLogger: TranslationDebugLogger,
     ): FallbackTranslator {
         return FallbackTranslator(

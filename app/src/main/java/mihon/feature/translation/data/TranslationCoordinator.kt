@@ -700,7 +700,11 @@ class TranslationCoordinator(
                 return@withContext
             }
 
-            val classification = SfxTextClassifier.reclassifyBlocks(rawRecognizedBlocks)
+            val classification = SfxTextClassifier.reclassifyBlocks(
+                blocks = rawRecognizedBlocks,
+                pageWidth = originalBitmap.width,
+                pageHeight = originalBitmap.height,
+            )
             val preserveShortVocals = preferences.preserveShortVocals.get()
             var preservedVocalsCount = 0
             val vocalFilteredBlocks = if (preserveShortVocals) {

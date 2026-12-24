@@ -295,6 +295,7 @@ dependencies {
 
     implementation(libs.webgpuviewer)
     implementation(libs.onnxruntime.android)
+    implementation(libs.llamacpp.kotlin)
 
     // UI libraries
     implementation(libs.material)

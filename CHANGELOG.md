@@ -42,6 +42,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - Show a thumbnail next to each chapter when the source provides one, which can be turned on per entry in the chapter settings' Display tab ([@AntsyLich](https://github.com/AntsyLich), [@Secozzi](https://github.com/Secozzi)) ([#4260](https://github.com/mihonapp/mihon/pull/4260))
 - Add real-time page translation controls in the reader and translation settings (Settings → Translation) ([@ninatan777](https://github.com/ninatan777))
   - Add downloadable offline text detection and Japanese manga recognition models in translation settings ([@ninatan777](https://github.com/ninatan777))
+  - Add downloadable offline Japanese-to-Chinese fallback translation model in translation settings ([@ninatan777](https://github.com/ninatan777))
 
 ### Changed
 - Use a new decoder for images Android can't decode itself, like AVIF, JPEG XL and HEIF, and support JPEG 2000 images ([@wwww-wwww](https://github.com/wwww-wwww)) ([#3786](https://github.com/mihonapp/mihon/pull/3786))

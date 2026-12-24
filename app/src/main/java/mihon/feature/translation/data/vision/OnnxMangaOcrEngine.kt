@@ -126,7 +126,12 @@ class OnnxMangaOcrEngine(
                             "det=$detFormatted, ocr=$ocrFormatted): \"${outcome.acceptedText}\""
                     }
                 }
-                results.add(block.copy(originalText = outcome.acceptedText))
+                results.add(
+                    block.copy(
+                        originalText = outcome.acceptedText,
+                        ocrConfidence = outcome.avgTokenProb,
+                    ),
+                )
                 onProgress?.invoke((index + 1).toFloat() / total.toFloat())
             }
             results

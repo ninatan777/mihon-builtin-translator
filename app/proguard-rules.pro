@@ -95,3 +95,7 @@
 # ONNX Runtime JNI bindings
 -keep class ai.onnxruntime.** { *; }
 -keep interface ai.onnxruntime.** { *; }
+
+# llama.cpp Kotlin JNI bindings
+-keep class org.nehuatl.llamacpp.** { *; }
+-keep interface org.nehuatl.llamacpp.** { *; }

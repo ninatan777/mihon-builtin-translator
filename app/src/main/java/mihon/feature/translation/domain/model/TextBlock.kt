@@ -15,6 +15,7 @@ data class TextBlock(
     val backgroundColor: Int? = null,
     val textColor: Int? = null,
     val confidence: Float = 1f,
+    val ocrConfidence: Float = 1f,
     val isSfx: Boolean = false,
 ) {
     val width: Float
@@ -22,4 +23,7 @@ data class TextBlock(
 
     val height: Float
         get() = (bottom - top).coerceAtLeast(0f)
+
+    val area: Float
+        get() = width * height
 }

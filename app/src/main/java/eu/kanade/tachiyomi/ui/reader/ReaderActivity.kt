@@ -1231,6 +1231,7 @@ private fun ReaderTranslationStatusPill(
         is TranslationStatus.Ready -> tachiyomi.presentation.core.i18n.stringResource(
             when {
                 showingOriginal -> MR.strings.translation_status_showing_original
+                status.isLocalFallback && "+" in status.engineUsed -> MR.strings.translation_status_ready_hybrid
                 status.isLocalFallback -> MR.strings.translation_status_ready_local
                 else -> MR.strings.translation_status_ready_cloud
             },

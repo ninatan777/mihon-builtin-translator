@@ -8,6 +8,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.domain.engine.TextTranslator
+import mihon.feature.translation.domain.model.ContentFilterFallbackStrategy
 import mihon.feature.translation.domain.model.TextBlock
 import mihon.feature.translation.domain.model.TranslationBatchResult
 import mihon.feature.translation.domain.model.TranslationContext
@@ -113,5 +114,168 @@ class FallbackTranslatorTest {
             result.shouldBeInstanceOf<TranslationBatchResult.Failure>().error shouldBe failure
             coVerify(exactly = 0) { val _ = local.translatePage(any(), any()) }
         }
+    }
+
+    @Test
+    fun `SMART_SPLIT_HYBRID isolates filtered bubble merges clean cloud with local Sakura and sums tokens`() =
+        runTest {
+            val eightBlocks = (1..8).map { id ->
+                TextBlock(id, 0f, 0f, 50f, 100f, isVertical = true, originalText = "台詞_$id")
+            }
+            val cloud = mockk<TextTranslator>()
+            val local = mockk<TextTranslator>()
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                engineMode.set(TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK)
+                contentFilterFallbackStrategy.set(ContentFilterFallbackStrategy.SMART_SPLIT_HYBRID)
+            }
+            val router = FallbackTranslator(preferences, cloud, local)
+
+            // Only block #6 triggers ContentFiltered on cloud
+            coEvery { cloud.translatePage(any(), any()) } answers {
+                val subset = firstArg<List<TextBlock>>()
+                if (subset.any { it.id == 6 }) {
+                    TranslationBatchResult.Failure(TranslationFailure.ContentFiltered("risk on #6"))
+                } else {
+                    TranslationBatchResult.Success(
+                        translations = subset.associate { it.id to "云端_${it.id}" },
+                        engineUsed = "deepseek-chat",
+                        promptTokens = 20L,
+                        completionTokens = 10L,
+                    )
+                }
+            }
+            val localSubsets = mutableListOf<List<TextBlock>>()
+            coEvery { local.translatePage(capture(localSubsets), any()) } answers {
+                val subset = firstArg<List<TextBlock>>()
+                TranslationBatchResult.Success(
+                    translations = subset.associate { it.id to "本地_${it.id}" },
+                    engineUsed = "Sakura-1.5B",
+                    promptTokens = 15L,
+                    completionTokens = 5L,
+                )
+            }
+
+            val result = router.translatePage(eightBlocks, context)
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+
+            // Depth 1: [1..4] cloud ok, [5..8] filtered -> Depth 2: [5..6] filtered (leaf size<=2), [7..8] cloud ok
+            result.engineUsed shouldBe "deepseek-chat + Sakura-1.5B"
+            result.isLocalFallback shouldBe true
+            localSubsets.single().map { it.id } shouldBe listOf(5, 6)
+            result.translations[1] shouldBe "云端_1"
+            result.translations[4] shouldBe "云端_4"
+            result.translations[5] shouldBe "本地_5"
+            result.translations[6] shouldBe "本地_6"
+            result.translations[7] shouldBe "云端_7"
+            result.translations[8] shouldBe "云端_8"
+            result.promptTokens shouldBe 55L
+            result.completionTokens shouldBe 25L
+        }
+
+    @Test
+    fun `SMART_SPLIT_HYBRID circuit breaker trips when both halves are filtered avoiding further cloud calls`() =
+        runTest {
+            val eightBlocks = (1..8).map { id ->
+                TextBlock(id, 0f, 0f, 50f, 100f, isVertical = true, originalText = "台詞_$id")
+            }
+            val cloud = mockk<TextTranslator>()
+            val local = mockk<TextTranslator>()
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                engineMode.set(TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK)
+                contentFilterFallbackStrategy.set(ContentFilterFallbackStrategy.SMART_SPLIT_HYBRID)
+            }
+            val router = FallbackTranslator(preferences, cloud, local)
+
+            // Both #2 (left half) and #7 (right half) trigger ContentFiltered -> circuit breaker trips at depth 1!
+            coEvery { cloud.translatePage(any(), any()) } answers {
+                val subset = firstArg<List<TextBlock>>()
+                if (subset.any { it.id == 2 || it.id == 7 }) {
+                    TranslationBatchResult.Failure(TranslationFailure.ContentFiltered("both halves filtered"))
+                } else {
+                    TranslationBatchResult.Success(
+                        translations = subset.associate { it.id to "云端_${it.id}" },
+                        engineUsed = "deepseek-chat",
+                    )
+                }
+            }
+            coEvery { local.translatePage(any(), any()) } answers {
+                val subset = firstArg<List<TextBlock>>()
+                TranslationBatchResult.Success(
+                    translations = subset.associate { it.id to "本地_${it.id}" },
+                    engineUsed = "Sakura-1.5B",
+                )
+            }
+
+            val result = router.translatePage(eightBlocks, context)
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+
+            // 1 initial full-page call + 2 depth-1 half calls = 3 total cloud calls (circuit breaker stopped depth 2!)
+            coVerify(exactly = 3) { val _ = cloud.translatePage(any(), any()) }
+            coVerify(exactly = 1) { val _ = local.translatePage(match { it.size == 8 }, any()) }
+            result.engineUsed shouldBe "Sakura-1.5B"
+            result.isLocalFallback shouldBe true
+            result.translations.size shouldBe 8
+        }
+
+    @Test
+    fun `SMART_SPLIT_HYBRID keeps clean cloud bubbles when local model is not installed after partial cloud success`() =
+        runTest {
+            val fourBlocks = (1..4).map { id ->
+                TextBlock(id, 0f, 0f, 50f, 100f, isVertical = true, originalText = "台詞_$id")
+            }
+            val cloud = mockk<TextTranslator>()
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                engineMode.set(TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK)
+                contentFilterFallbackStrategy.set(ContentFilterFallbackStrategy.SMART_SPLIT_HYBRID)
+            }
+            val router = FallbackTranslator(preferences, cloud, LocalFallbackTranslatorStub())
+
+            coEvery { cloud.translatePage(any(), any()) } answers {
+                val subset = firstArg<List<TextBlock>>()
+                if (subset.any { it.id == 4 }) {
+                    TranslationBatchResult.Failure(TranslationFailure.ContentFiltered("filtered #4"))
+                } else {
+                    TranslationBatchResult.Success(
+                        translations = subset.associate { it.id to "云端_${it.id}" },
+                        engineUsed = "deepseek-chat",
+                    )
+                }
+            }
+
+            val result = router.translatePage(fourBlocks, context)
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+
+            result.engineUsed shouldBe "deepseek-chat"
+            result.isLocalFallback shouldBe false
+            result.translations shouldBe mapOf(1 to "云端_1", 2 to "云端_2")
+        }
+
+    @Test
+    fun `WHOLE_PAGE_LOCAL skips bisection and routes entire page directly to local on ContentFiltered`() = runTest {
+        val fourBlocks = (1..4).map { id ->
+            TextBlock(id, 0f, 0f, 50f, 100f, isVertical = true, originalText = "台詞_$id")
+        }
+        val cloud = mockk<TextTranslator>()
+        val local = mockk<TextTranslator>()
+        val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+            engineMode.set(TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK)
+            contentFilterFallbackStrategy.set(ContentFilterFallbackStrategy.WHOLE_PAGE_LOCAL)
+        }
+        val router = FallbackTranslator(preferences, cloud, local)
+
+        coEvery { cloud.translatePage(fourBlocks, context) } returns
+            TranslationBatchResult.Failure(TranslationFailure.ContentFiltered())
+        coEvery { local.translatePage(fourBlocks, context) } returns TranslationBatchResult.Success(
+            translations = fourBlocks.associate { it.id to "本地_${it.id}" },
+            engineUsed = "Sakura-1.5B",
+        )
+
+        val result = router.translatePage(fourBlocks, context)
+            .shouldBeInstanceOf<TranslationBatchResult.Success>()
+
+        coVerify(exactly = 1) { val _ = cloud.translatePage(any(), any()) }
+        coVerify(exactly = 1) { val _ = local.translatePage(fourBlocks, any()) }
+        result.translations.size shouldBe 4
+        result.isLocalFallback shouldBe true
     }
 }

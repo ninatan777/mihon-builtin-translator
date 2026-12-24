@@ -88,7 +88,10 @@ class TranslationModelManager(
             isInstalled(TranslationModelId.OCR_VOCAB)
 
     val isAllM2Installed: Boolean
-        get() = TranslationModelId.entries.all(::isInstalled)
+        get() = TranslationModelId.M2_VISION_MODELS.all(::isInstalled)
+
+    val isLocalLlmReady: Boolean
+        get() = isInstalled(TranslationModelId.LOCAL_LLM_SAKURA_1_5B)
 
     fun isInstalled(id: TranslationModelId): Boolean {
         val state = _states.value[id]
@@ -121,7 +124,7 @@ class TranslationModelManager(
 
     suspend fun downloadAllModelsAwait(): Boolean {
         var allSucceeded = true
-        for (id in TranslationModelId.entries) {
+        for (id in TranslationModelId.M2_VISION_MODELS) {
             currentCoroutineContext().ensureActive()
             if (isInstalled(id)) continue
             val ok = downloadModelAwait(id)
@@ -350,6 +353,11 @@ class TranslationModelManager(
                     updateState(id, ModelInstallState.Error(ModelErrorKind.INVALID_FILE))
                     return@withLock false
                 }
+                if (id == TranslationModelId.LOCAL_LLM_SAKURA_1_5B && !hasGgufMagicHeader(tempImport)) {
+                    tempImport.delete()
+                    updateState(id, ModelInstallState.Error(ModelErrorKind.INVALID_FILE))
+                    return@withLock false
+                }
 
                 notifyModelChanging(setOf(id))
                 atomicMove(tempImport, destination)
@@ -451,6 +459,21 @@ class TranslationModelManager(
     private fun partFile(id: TranslationModelId): File = File(modelsDir, "${id.localFileName}.part")
 
     private fun importedMarkerFile(id: TranslationModelId): File = File(modelsDir, "${id.localFileName}.imported")
+
+    private fun hasGgufMagicHeader(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return try {
+            val header = ByteArray(4)
+            val readCount = FileInputStream(file).use { it.read(header) }
+            readCount == 4 &&
+                header[0] == 'G'.code.toByte() &&
+                header[1] == 'G'.code.toByte() &&
+                header[2] == 'U'.code.toByte() &&
+                header[3] == 'F'.code.toByte()
+        } catch (_: IOException) {
+            false
+        }
+    }
 
     private suspend fun computeSha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
