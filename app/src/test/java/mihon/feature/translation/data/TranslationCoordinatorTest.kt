@@ -846,4 +846,111 @@ class TranslationCoordinatorTest {
             preferences.getStats().promptTokens shouldBe 88L
             preferences.getStats().completionTokens shouldBe 22L
         }
+
+    @Test
+    fun `auto-skips Chinese pages filters Chinese credit blocks allows manual retranslate and handles all-blank LLM`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+            val fakeBitmap = mockk<Bitmap>(relaxed = true) {
+                every { width } returns 800
+                every { height } returns 1200
+            }
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+            coEvery { typesetter.render(any(), any(), any(), any()) } returns fakeBitmap
+
+            val chinesePageBlocks = listOf(
+                TextBlock(1, 20f, 20f, 90f, 220f, isVertical = true, originalText = "你们现在打算去哪里啊？"),
+                TextBlock(2, 120f, 20f, 190f, 220f, isVertical = true, originalText = "我觉得这样已经没有问题了！"),
+            )
+            val mixedCreditAndJpBlocks = listOf(
+                TextBlock(1, 20f, 20f, 80f, 220f, isVertical = true, originalText = "本汉化仅供学习交流禁止转载"),
+                TextBlock(2, 120f, 20f, 190f, 220f, isVertical = true, originalText = "おはよう、先輩！"),
+            )
+            val shortJpKanjiBlock = listOf(
+                TextBlock(1, 20f, 20f, 90f, 160f, isVertical = true, originalText = "生徒会長"),
+            )
+
+            var activeOcrOutput = chinesePageBlocks
+            var returnAllBlankFromCloud = false
+            val sentToTranslator = mutableListOf<List<TextBlock>>()
+
+            coEvery { detector.detect(any()) } answers { activeOcrOutput.map { it.copy(originalText = "") } }
+            coEvery { ocr.recognize(any(), any(), any()) } answers { activeOcrOutput }
+            coEvery { translator.translatePage(capture(sentToTranslator), any()) } answers {
+                val inputBlocks = firstArg<List<TextBlock>>()
+                val translations = if (returnAllBlankFromCloud) {
+                    inputBlocks.associate { it.id to "" }
+                } else {
+                    inputBlocks.associate { it.id to "译:${it.originalText}" }
+                }
+                TranslationBatchResult.Success(
+                    translations = translations,
+                    engineUsed = "deepseek-chat",
+                )
+            }
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(0)
+            }
+            val cache = makeCache()
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = cache,
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = { fakeBitmap },
+                encodeBitmap = { "rendered-zh-test".encodeToByteArray() },
+            )
+
+            val pages = makeChapterPages(chapterId = 505L, count = 3)
+
+            // 1) Already-Chinese page -> skipped with 0 API calls, 0 typesetter calls, meta engineUsed="skip-zh"
+            coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 88L, mangaTitle = "ZhSkip")
+            advanceUntilIdle()
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.NoText
+            pages[0].translatedStream shouldBe null
+            sentToTranslator.shouldBeEmpty()
+            coVerify(exactly = 0) { val _ = typesetter.render(any(), any(), any(), any()) }
+
+            val p0Hash = "original-image-page-0".encodeToByteArray().toByteString().sha256().hex()
+            val configFp = preferences.configFingerprint(mangaTitle = "ZhSkip", mangaId = 88L)
+            cache.getMeta(p0Hash, configFp, mangaId = 88L)?.engineUsed shouldBe
+                TranslationCoordinator.SKIP_CHINESE_ENGINE_TAG
+
+            // Manual Retranslate (bypassCache = true) bypasses the Chinese skip guard as user escape hatch
+            coordinator.retranslatePage(pages[0], mangaId = 88L, mangaTitle = "ZhSkip")
+            advanceUntilIdle()
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            sentToTranslator.size shouldBe 1
+
+            // 2) Mixed raw JP page with Chinese scanlation credit block -> credit filtered out before LLM
+            sentToTranslator.clear()
+            activeOcrOutput = mixedCreditAndJpBlocks
+            coordinator.onPageSelected(pages, currentIndex = 1, mangaId = 88L, mangaTitle = "ZhSkip")
+            advanceUntilIdle()
+            pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            sentToTranslator.single().map { it.originalText } shouldBe listOf("おはよう、先輩！")
+
+            // 3) Cloud LLM returning all "" blank translations -> NoText without painting over original artwork
+            sentToTranslator.clear()
+            activeOcrOutput = shortJpKanjiBlock
+            returnAllBlankFromCloud = true
+            val renderCallsBeforeP2 = 2
+            coordinator.onPageSelected(pages, currentIndex = 2, mangaId = 88L, mangaTitle = "ZhSkip")
+            advanceUntilIdle()
+            sentToTranslator.single().map { it.originalText } shouldBe listOf("生徒会長")
+            pages[2].translationStateFlow.value shouldBe TranslationStatus.NoText
+            pages[2].translatedStream shouldBe null
+            coVerify(exactly = renderCallsBeforeP2) { val _ = typesetter.render(any(), any(), any(), any()) }
+        }
 }

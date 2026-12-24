@@ -441,4 +441,37 @@ class OpenAiCompatibleTranslatorTest {
             otherGatewayBody shouldNotContain """"thinking""""
             otherLogs shouldContain "thinking=default"
         }
+
+    @Test
+    fun `preserves explicit empty string translations for already-Chinese blocks without throwing ParseError`() =
+        runTest {
+            var capturedPromptBody = ""
+            val translator = translatorWithInterceptor { req ->
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                capturedPromptBody = buf.readUtf8()
+                jsonResponse(
+                    req,
+                    200,
+                    """{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"\"},{\"id\":2,\"text\":\"今天天气真好呢。\"}]}"}}]}""",
+                )
+            }
+
+            val mixedResult = translator.translatePage(sampleBlocks(), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            capturedPromptBody shouldContain "Simplified or Traditional Chinese"
+            mixedResult.translations shouldBe mapOf(1 to "", 2 to "今天天气真好呢。")
+
+            // All-empty response (entire page already Chinese) also succeeds cleanly instead of throwing ParseError
+            val allBlankTranslator = translatorWithInterceptor { req ->
+                jsonResponse(
+                    req,
+                    200,
+                    """{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"\"}]}"}}]}""",
+                )
+            }
+            val allBlankResult = allBlankTranslator.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            allBlankResult.translations shouldBe mapOf(1 to "")
+        }
 }

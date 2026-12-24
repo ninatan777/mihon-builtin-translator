@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -588,6 +589,10 @@ class OpenAiCompatibleTranslator(
             append(
                 " Translate every input block in blocks accurately and concisely so it fits inside its speech bubble. ",
             )
+            append(
+                "If an input block is already in Simplified or Traditional Chinese (not Japanese), " +
+                    "return \"\" for its \"text\" so original artwork stays untouched. ",
+            )
             append("Respond ONLY with valid JSON in the exact format: ")
             append("""{"translations":[{"id":0,"text":"..."}]}""")
             append(" without markdown fences or extra commentary.")
@@ -733,8 +738,11 @@ class OpenAiCompatibleTranslator(
                 } else {
                     for ((key, value) in element) {
                         val id = key.toIntOrNull() ?: continue
-                        val text = (value as? JsonPrimitive)?.contentOrNull?.trim()
-                        if (!text.isNullOrEmpty()) {
+                        val text = (value as? JsonPrimitive)
+                            ?.takeIf { it !is JsonNull }
+                            ?.contentOrNull
+                            ?.trim()
+                        if (text != null) {
                             result[id] = text
                         }
                     }
@@ -753,9 +761,10 @@ class OpenAiCompatibleTranslator(
                             ?: obj["translatedText"]
                         )
                         ?.let { it as? JsonPrimitive }
+                        ?.takeIf { it !is JsonNull }
                         ?.contentOrNull
                         ?.trim()
-                    if (!text.isNullOrEmpty()) {
+                    if (text != null) {
                         result[id] = text
                     }
                 }

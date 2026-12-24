@@ -278,4 +278,21 @@ class FallbackTranslatorTest {
         result.translations.size shouldBe 4
         result.isLocalFallback shouldBe true
     }
+
+    @Test
+    fun `treats explicit empty string translation from cloud as handled without triggering local fallback`() =
+        runTest {
+            val (router, cloud, local) = setup(TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK)
+            coEvery { cloud.translatePage(blocks, context) } returns TranslationBatchResult.Success(
+                translations = mapOf(1 to ""),
+                engineUsed = "deepseek-chat",
+            )
+
+            val result = router.translatePage(blocks, context)
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+
+            result.translations shouldBe mapOf(1 to "")
+            result.isLocalFallback shouldBe false
+            coVerify(exactly = 0) { val _ = local.translatePage(any(), any()) }
+        }
 }

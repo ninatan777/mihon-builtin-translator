@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.translator.FallbackTranslator
+import mihon.feature.translation.data.vision.ChineseContentDetector
 import mihon.feature.translation.data.vision.SfxTextClassifier
 import mihon.feature.translation.domain.engine.ImageTypesetter
 import mihon.feature.translation.domain.engine.OcrEngine
@@ -484,15 +485,30 @@ class TranslationCoordinator(
                 return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
             }
 
-            val recognizedBlocks = filterTranslatableBlocksAfterOcr(
+            val sfxFilteredBlocks = filterTranslatableBlocksAfterOcr(
                 rawRecognizedBlocks = rawRecognizedBlocks,
                 pageWidth = originalBitmap.width,
                 pageHeight = originalBitmap.height,
                 sfxMode = sfxMode,
                 pageNumber = page.number,
             )
-            if (recognizedBlocks.isEmpty()) {
+            if (sfxFilteredBlocks.isEmpty()) {
                 cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
+                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
+            }
+
+            val recognizedBlocks = filterAlreadyChineseContent(
+                blocks = sfxFilteredBlocks,
+                bypassChineseSkip = false,
+                pageNumber = page.number,
+            )
+            if (recognizedBlocks.isEmpty()) {
+                cacheEmptyNoTextMeta(
+                    imageHash = imageHash,
+                    configFingerprint = configFingerprint,
+                    mangaId = mangaId,
+                    engineUsed = SKIP_CHINESE_ENGINE_TAG,
+                )
                 return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
             }
 
@@ -512,9 +528,11 @@ class TranslationCoordinator(
                 }
                 is TranslationBatchResult.Success -> {
                     val translatedBlocks = batchResult.applyTo(recognizedBlocks)
+                    val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
+                        .filter { it.translatedText.isNotBlank() }
                     val meta = PageTranslationMeta(
                         imageHash = imageHash,
-                        blocks = translatedBlocks,
+                        blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
                         engineUsed = batchResult.engineUsed,
                         translatedAtEpochMs = clock(),
                         isLocalFallback = batchResult.isLocalFallback,
@@ -528,6 +546,12 @@ class TranslationCoordinator(
                         )
                     }
                     currentCoroutineContext().ensureActive()
+                    if (renderableBlocks.isEmpty()) {
+                        debugLogger?.info(STAGE, pageNumber = page.number) {
+                            "Translator returned all blank translations -> NoText (untouched original)"
+                        }
+                        return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
+                    }
                     bitmapReleased = true
                     renderAndCacheDirect(
                         originalBitmap = originalBitmap,
@@ -1062,18 +1086,34 @@ class TranslationCoordinator(
                 return@withContext
             }
 
-            val recognizedBlocks = filterTranslatableBlocksAfterOcr(
+            val sfxFilteredBlocks = filterTranslatableBlocksAfterOcr(
                 rawRecognizedBlocks = rawRecognizedBlocks,
                 pageWidth = originalBitmap.width,
                 pageHeight = originalBitmap.height,
                 sfxMode = sfxMode,
                 pageNumber = page.number,
             )
-            if (recognizedBlocks.isEmpty()) {
+            if (sfxFilteredBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) {
                     "0 translatable blocks remain after post-OCR filters (sfxMode=$sfxMode) -> NoText"
                 }
                 cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
+                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
+                return@withContext
+            }
+
+            val recognizedBlocks = filterAlreadyChineseContent(
+                blocks = sfxFilteredBlocks,
+                bypassChineseSkip = request.bypassCache,
+                pageNumber = page.number,
+            )
+            if (recognizedBlocks.isEmpty()) {
+                cacheEmptyNoTextMeta(
+                    imageHash = imageHash,
+                    configFingerprint = configFingerprint,
+                    mangaId = request.mangaId,
+                    engineUsed = SKIP_CHINESE_ENGINE_TAG,
+                )
                 markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
                 return@withContext
             }
@@ -1153,9 +1193,11 @@ class TranslationCoordinator(
                 }
                 is TranslationBatchResult.Success -> {
                     val translatedBlocks = batchResult.applyTo(recognizedBlocks)
+                    val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
+                        .filter { it.translatedText.isNotBlank() }
                     val meta = PageTranslationMeta(
                         imageHash = imageHash,
-                        blocks = translatedBlocks,
+                        blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
                         engineUsed = batchResult.engineUsed,
                         translatedAtEpochMs = clock(),
                         isLocalFallback = batchResult.isLocalFallback,
@@ -1181,6 +1223,17 @@ class TranslationCoordinator(
                                 "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
                         }
                         resetIfInFlight(page)
+                        return@withContext
+                    }
+                    if (renderableBlocks.isEmpty()) {
+                        debugLogger?.info(STAGE, pageNumber = page.number) {
+                            "Translator returned all blank translations -> NoText (untouched original)"
+                        }
+                        markPageNoTextAndExtendPreload(
+                            page = page,
+                            sessionToken = request.sessionToken,
+                            bumpRevision = true,
+                        )
                         return@withContext
                     }
                     recordDialogueHistory(request.key, request.sessionToken, translatedBlocks)
@@ -1225,6 +1278,7 @@ class TranslationCoordinator(
         imageHash: String,
         configFingerprint: String,
         mangaId: Long?,
+        engineUsed: String = "none",
     ) {
         cache.putMeta(
             imageHash = imageHash,
@@ -1232,11 +1286,45 @@ class TranslationCoordinator(
             meta = PageTranslationMeta(
                 imageHash = imageHash,
                 blocks = emptyList(),
-                engineUsed = "none",
+                engineUsed = engineUsed,
                 translatedAtEpochMs = clock(),
             ),
             mangaId = mangaId,
         )
+    }
+
+    private fun filterAlreadyChineseContent(
+        blocks: List<TextBlock>,
+        bypassChineseSkip: Boolean,
+        pageNumber: Int,
+    ): List<TextBlock> {
+        if (bypassChineseSkip || blocks.isEmpty()) return blocks
+
+        val pageAnalysis = ChineseContentDetector.analyzePage(blocks)
+        if (pageAnalysis.isChinese) {
+            debugLogger?.info(STAGE, pageNumber = pageNumber) {
+                "Skipped already-Chinese page (hanzi=${pageAnalysis.hanzi}, " +
+                    "hiragana=${pageAnalysis.hiragana}, katakana=${pageAnalysis.katakana}, " +
+                    "markers=${pageAnalysis.markerHits}, phrases=${pageAnalysis.phraseHits}) -> NoText"
+            }
+            return emptyList()
+        }
+
+        var skippedChineseBlocks = 0
+        val remaining = blocks.filterNot { block ->
+            val isZhCredit = ChineseContentDetector.isChineseBlock(block.originalText)
+            if (isZhCredit) {
+                skippedChineseBlocks++
+            }
+            isZhCredit
+        }
+        if (skippedChineseBlocks > 0) {
+            debugLogger?.info(STAGE, pageNumber = pageNumber) {
+                "Filtered Chinese blocks: skippedChineseBlocks=$skippedChineseBlocks, " +
+                    "remaining=${remaining.size}"
+            }
+        }
+        return remaining
     }
 
     private fun filterTranslatableBlocksAfterOcr(
@@ -1465,6 +1553,7 @@ class TranslationCoordinator(
     companion object {
         private const val STAGE = "COORD"
         const val OCR_MODELS_PENDING_REASON = "OCR models pending (M2)"
+        const val SKIP_CHINESE_ENGINE_TAG = "skip-zh"
         const val MAX_NOTEXT_PRELOAD_EXTENSION = 4
         private const val GRACE_WINDOW_PRIORITY = 100
         private const val LOCAL_ENGINE_LABEL = "Sakura-1.5B (Local)"

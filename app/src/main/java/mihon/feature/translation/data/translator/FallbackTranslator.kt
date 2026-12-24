@@ -106,7 +106,10 @@ class FallbackTranslator(
             return nonRecoverable
         }
 
-        if (state.localFallbackBlocks.isEmpty()) {
+        val unhandledFallbackBlocks = state.localFallbackBlocks.filter { block ->
+            block.id !in state.cloudTranslations
+        }
+        if (unhandledFallbackBlocks.isEmpty()) {
             return TranslationBatchResult.Success(
                 translations = state.cloudTranslations,
                 engineUsed = state.cloudEngineUsed ?: DEFAULT_CLOUD_LABEL,
@@ -118,18 +121,18 @@ class FallbackTranslator(
 
         if (state.cloudTranslations.isEmpty()) {
             return translateWholeSubsetOnLocal(
-                blocks = state.localFallbackBlocks,
+                blocks = unhandledFallbackBlocks,
                 context = context,
                 primaryCloudFailure = initialCloudFailure,
             )
         }
 
         debugLogger?.info(STAGE) {
-            "Hybrid split isolated ${state.localFallbackBlocks.size}/${allBlocks.size} filtered blocks " +
+            "Hybrid split isolated ${unhandledFallbackBlocks.size}/${allBlocks.size} filtered blocks " +
                 "for local Sakura-1.5B (${state.cloudTranslations.size} clean cloud blocks retained)"
         }
 
-        return when (val localResult = markAsLocal(localTranslator.translatePage(state.localFallbackBlocks, context))) {
+        return when (val localResult = markAsLocal(localTranslator.translatePage(unhandledFallbackBlocks, context))) {
             is TranslationBatchResult.Success -> {
                 val merged = LinkedHashMap<Int, String>(
                     state.cloudTranslations.size + localResult.translations.size,
@@ -155,7 +158,7 @@ class FallbackTranslator(
                 debugLogger?.warn(STAGE) {
                     "Local fallback unavailable/failed (${localResult.error.javaClass.simpleName}) after partial " +
                         "cloud success; keeping ${state.cloudTranslations.size} clean cloud blocks and skipping " +
-                        "filtered blocks ${state.localFallbackBlocks.map { it.id }}"
+                        "filtered blocks ${unhandledFallbackBlocks.map { it.id }}"
                 }
                 TranslationBatchResult.Success(
                     translations = state.cloudTranslations,
