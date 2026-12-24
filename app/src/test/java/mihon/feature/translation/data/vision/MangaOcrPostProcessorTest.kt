@@ -145,4 +145,52 @@ class MangaOcrPostProcessorTest {
             isFreeText = false,
         ) shouldBe false
     }
+
+    @Test
+    fun `hasSufficientInkContrast rejects uniform black edge-bleed white and dark dust while accepting real text`() {
+        val size = 224
+        val area = size * size
+
+        // 1) Pure solid black panel border -> false
+        val pureBlack = FloatArray(area) { 0f }
+        MangaOcrPostProcessor.hasSufficientInkContrast(pureBlack) shouldBe false
+
+        // 2) Pure solid black with bright white outer panel edge bleed in outer 9% margin -> false
+        val blackWithOuterEdgeBleed = FloatArray(area) { idx ->
+            val x = idx % size
+            val y = idx / size
+            if (x < 20 || x >= size - 20 || y < 20 || y >= size - 20) 255f else 4f
+        }
+        MangaOcrPostProcessor.hasSufficientInkContrast(blackWithOuterEdgeBleed) shouldBe false
+
+        // 3) Pure solid white margin (both 0..255 and -1..1 normalized) -> false
+        MangaOcrPostProcessor.hasSufficientInkContrast(FloatArray(area) { 255f }) shouldBe false
+        MangaOcrPostProcessor.hasSufficientInkContrast(FloatArray(area) { 1f }) shouldBe false
+
+        // 4) Solid black border with 8% dark gray dust/compression specks (no bright white strokes > 120) -> false
+        val noisyBlackDust = FloatArray(area) { idx ->
+            if (idx % 12 == 0) 78f else 6f
+        }
+        MangaOcrPostProcessor.hasSufficientInkContrast(noisyBlackDust) shouldBe false
+
+        // 5) Real black-on-white speech bubble text (both 0..255 and -1..1 normalized) -> true
+        val blackOnWhite = FloatArray(area) { idx ->
+            val x = idx % size
+            val y = idx / size
+            val inStrokeBand = x in 70..150 && y in 50..175 && ((x + y) % 5 == 0)
+            if (inStrokeBand) 16f else 248f
+        }
+        MangaOcrPostProcessor.hasSufficientInkContrast(blackOnWhite) shouldBe true
+        val blackOnWhiteNormalized = FloatArray(area) { i -> (blackOnWhite[i] / 255f - 0.5f) / 0.5f }
+        MangaOcrPostProcessor.hasSufficientInkContrast(blackOnWhiteNormalized) shouldBe true
+
+        // 6) Real white-on-black reversed narration text -> true
+        val whiteOnBlack = FloatArray(area) { idx ->
+            val x = idx % size
+            val y = idx / size
+            val inWhiteStrokes = x in 72..152 && y in 48..176 && ((x * 3 + y) % 6 == 0)
+            if (inWhiteStrokes) 238f else 10f
+        }
+        MangaOcrPostProcessor.hasSufficientInkContrast(whiteOnBlack) shouldBe true
+    }
 }

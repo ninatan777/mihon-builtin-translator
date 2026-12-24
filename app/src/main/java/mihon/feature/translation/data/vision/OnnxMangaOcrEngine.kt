@@ -41,7 +41,7 @@ import kotlin.time.TimeSource
 class OnnxMangaOcrEngine(
     private val modelManager: TranslationModelManager,
     @AppCoroutineScope private val appScope: CoroutineScope,
-    private val debugLogger: TranslationDebugLogger? = null,
+    private val debugLogger: TranslationDebugLogger,
 ) : OcrEngine {
 
     private data class LoadedOcrBundle(
@@ -67,6 +67,7 @@ class OnnxMangaOcrEngine(
         val acceptedText: String,
         val avgTokenProb: Float,
         val rejectedAsHallucination: Boolean,
+        val skippedBlankMetrics: MangaOcrPostProcessor.InkContrastMetrics? = null,
     )
 
     private val sessionMutex = Mutex()
@@ -115,13 +116,22 @@ class OnnxMangaOcrEngine(
                 val elapsedMs = bubbleMark.elapsedNow().inWholeMilliseconds
                 val detFormatted = String.format(Locale.US, "%.2f", block.confidence)
                 val ocrFormatted = String.format(Locale.US, "%.2f", outcome.avgTokenProb)
-                if (outcome.rejectedAsHallucination) {
-                    debugLogger?.info(STAGE) {
+                val skippedBlank = outcome.skippedBlankMetrics
+                if (skippedBlank != null) {
+                    val meanFmt = String.format(Locale.US, "%.1f", skippedBlank.mean)
+                    val stdFmt = String.format(Locale.US, "%.1f", skippedBlank.stdDev)
+                    val contrastFmt = String.format(Locale.US, "%.3f", skippedBlank.contrastRatio)
+                    debugLogger.info(STAGE) {
+                        "Skipped uniform/blank crop block #${block.id} " +
+                            "(mean=$meanFmt std=$stdFmt contrast=$contrastFmt)"
+                    }
+                } else if (outcome.rejectedAsHallucination) {
+                    debugLogger.info(STAGE) {
                         "Rejected hallucination block #${block.id} (${elapsedMs}ms, sfx=${block.isSfx}, " +
                             "det=$detFormatted, ocr=$ocrFormatted): \"${outcome.rawText}\""
                     }
                 } else {
-                    debugLogger?.info(STAGE) {
+                    debugLogger.info(STAGE) {
                         "Block #${block.id} (${elapsedMs}ms, sfx=${block.isSfx}, " +
                             "det=$detFormatted, ocr=$ocrFormatted): \"${outcome.acceptedText}\""
                     }
@@ -199,7 +209,7 @@ class OnnxMangaOcrEngine(
         )
         loadedBundle = bundle
 
-        debugLogger?.info(STAGE) {
+        debugLogger.info(STAGE) {
             val encInputs = encoderSession.inputNames.joinToString()
             val encOutputs = encoderSession.outputNames.joinToString()
             val decInputs = decoderSession.inputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
@@ -222,7 +232,12 @@ class OnnxMangaOcrEngine(
             avgTokenProb = 0f,
             rejectedAsHallucination = false,
         )
-        val croppedBuffer = cropAndPreprocessToGrayscaleRgb(fullBitmap, block) ?: return emptyOutcome
+        val grayPixels224 = cropToGrayscale224(fullBitmap, block) ?: return emptyOutcome
+        val inkMetrics = MangaOcrPostProcessor.analyzeInkContrast(grayPixels224, INPUT_SIZE, INPUT_SIZE)
+        if (!inkMetrics.hasSufficientContrast) {
+            return emptyOutcome.copy(skippedBlankMetrics = inkMetrics)
+        }
+        val croppedBuffer = grayscale224ToPlanarRgbBuffer(grayPixels224)
         val imageShape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
 
         var encoderHiddenTensor: OnnxTensor? = null
@@ -349,7 +364,7 @@ class OnnxMangaOcrEngine(
                 probSum += prediction.probability
 
                 if (MangaOcrPostProcessor.shouldStopOnRepetition(generatedOnly)) {
-                    debugLogger?.warn(STAGE) { "Stopped repetitive OCR token loop on block #${block.id}" }
+                    debugLogger.warn(STAGE) { "Stopped repetitive OCR token loop on block #${block.id}" }
                     break
                 }
             }
@@ -382,10 +397,9 @@ class OnnxMangaOcrEngine(
     }
 
     /**
-     * Crops [block] with +6% padding, converts to grayscale-RGB, resizes to 224x224,
-     * and normalizes `(v / 255f - 0.5f) / 0.5f` into NCHW `[1, 3, 224, 224]`.
+     * Crops [block] with +6% padding, resizes to 224x224, and extracts `0..255` grayscale luminance values.
      */
-    private fun cropAndPreprocessToGrayscaleRgb(fullBitmap: Bitmap, block: TextBlock): FloatBuffer? {
+    private fun cropToGrayscale224(fullBitmap: Bitmap, block: TextBlock): FloatArray? {
         val imgW = fullBitmap.width
         val imgH = fullBitmap.height
         val padX = max(2f, block.width * CROP_PAD_RATIO)
@@ -414,22 +428,15 @@ class OnnxMangaOcrEngine(
             val pixels = IntArray(area)
             resized.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
-            val planar = FloatArray(3 * area)
-            val gOffset = area
-            val bOffset = 2 * area
-
+            val grayPixels = FloatArray(area)
             for (i in 0 until area) {
                 val argb = pixels[i]
                 val r = (argb shr 16) and 0xFF
                 val g = (argb shr 8) and 0xFF
                 val b = argb and 0xFF
-                val gray = 0.299f * r + 0.587f * g + 0.114f * b
-                val normalized = (gray / 255f - 0.5f) / 0.5f
-                planar[i] = normalized
-                planar[gOffset + i] = normalized
-                planar[bOffset + i] = normalized
+                grayPixels[i] = 0.299f * r + 0.587f * g + 0.114f * b
             }
-            return FloatBuffer.wrap(planar)
+            return grayPixels
         } finally {
             if (scaled != null && scaled !== cropped && scaled !== fullBitmap) {
                 scaled.recycle()
@@ -438,6 +445,23 @@ class OnnxMangaOcrEngine(
                 cropped.recycle()
             }
         }
+    }
+
+    /**
+     * Normalizes `0..255` [grayPixels224] via `(v / 255f - 0.5f) / 0.5f` into NCHW `[1, 3, 224, 224]`.
+     */
+    private fun grayscale224ToPlanarRgbBuffer(grayPixels224: FloatArray): FloatBuffer {
+        val area = grayPixels224.size
+        val planar = FloatArray(3 * area)
+        val gOffset = area
+        val bOffset = 2 * area
+        for (i in 0 until area) {
+            val normalized = (grayPixels224[i] / 255f - 0.5f) / 0.5f
+            planar[i] = normalized
+            planar[gOffset + i] = normalized
+            planar[bOffset + i] = normalized
+        }
+        return FloatBuffer.wrap(planar)
     }
 
     private fun createSequenceIdsTensor(

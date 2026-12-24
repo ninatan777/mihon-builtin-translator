@@ -23,6 +23,7 @@ import mihon.feature.translation.domain.engine.ImageTypesetter
 import mihon.feature.translation.domain.engine.OcrEngine
 import mihon.feature.translation.domain.engine.TextDetector
 import mihon.feature.translation.domain.engine.TextTranslator
+import okhttp3.Protocol
 import kotlin.time.Duration.Companion.seconds
 
 @BindingContainer
@@ -55,6 +56,8 @@ object TranslationBindings {
     ): TranslationModelManager {
         val downloadClient = networkHelper.client.newBuilder()
             .apply { interceptors().removeAll { it is CloudflareInterceptor } }
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
             .cache(null)
             .followRedirects(true)
             .followSslRedirects(true)

@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -161,7 +162,7 @@ class TranslationModelManager(
             val destination = finalFile(id)
 
             try {
-                val downloaded = executeDownloadWithResume(id, url, part)
+                val downloaded = executeDownloadWithAutoRetry(id, url, part)
                 if (!downloaded) return@withLock false
 
                 updateState(id, ModelInstallState.Verifying)
@@ -214,6 +215,35 @@ class TranslationModelManager(
                 debugLogger?.error(STAGE) { "Unexpected error downloading ${id.localFileName}: ${e.message}" }
                 updateState(id, ModelInstallState.Error(ModelErrorKind.IO, detail = e.message.orEmpty()))
                 false
+            }
+        }
+    }
+
+    private suspend fun executeDownloadWithAutoRetry(
+        id: TranslationModelId,
+        url: String,
+        part: File,
+    ): Boolean {
+        var retryAttempt = 0
+        while (true) {
+            try {
+                return executeDownloadWithResume(id, url, part)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (retryAttempt >= MAX_DOWNLOAD_RETRIES) {
+                    throw e
+                }
+                retryAttempt++
+                val delayMs = RETRY_BASE_DELAY_MS * retryAttempt
+                val resumeBytes = if (part.isFile) part.length().coerceAtLeast(0L) else 0L
+                debugLogger?.warn(STAGE) {
+                    "Auto-retrying download for ${id.localFileName} " +
+                        "($retryAttempt/$MAX_DOWNLOAD_RETRIES) in ${delayMs}ms " +
+                        "from ${resumeBytes}B after error: ${e.message}"
+                }
+                delay(delayMs)
             }
         }
     }
@@ -508,6 +538,8 @@ class TranslationModelManager(
 
     companion object {
         const val MODELS_DIR_NAME = "translation_models"
+        const val MAX_DOWNLOAD_RETRIES = 5
+        const val RETRY_BASE_DELAY_MS = 1_500L
         private const val STAGE = "MODEL"
         private const val BUFFER_SIZE = 64 * 1024
         private const val MIN_VOCAB_BYTES = 16L

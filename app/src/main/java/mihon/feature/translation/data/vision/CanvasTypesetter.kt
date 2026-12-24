@@ -28,7 +28,7 @@ import kotlin.time.TimeSource
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
 class CanvasTypesetter(
-    private val debugLogger: TranslationDebugLogger? = null,
+    private val debugLogger: TranslationDebugLogger,
 ) : ImageTypesetter {
 
     override suspend fun render(
@@ -100,7 +100,7 @@ class CanvasTypesetter(
             )
         }
 
-        debugLogger?.debug("TYPESET") {
+        debugLogger.debug("TYPESET") {
             "Rendered ${renderable.size} blocks on ${imageWidth}x$imageHeight " +
                 "fontScale=$fontScale sfx=$sfxMode in ${mark.elapsedNow().inWholeMilliseconds}ms"
         }

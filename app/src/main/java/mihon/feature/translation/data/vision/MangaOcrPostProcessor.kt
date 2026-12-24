@@ -1,6 +1,8 @@
 package mihon.feature.translation.data.vision
 
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.sqrt
 
 /**
  * Pure JVM vocabulary parser, softmax confidence gate, hallucination filter, repetition loop stopper,
@@ -20,6 +22,14 @@ internal object MangaOcrPostProcessor {
     const val MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN = 45
     const val MIN_HALLUCINATION_ASCII_LETTERS = 10
 
+    const val INNER_CORE_BORDER_RATIO = 0.10f
+    const val MIN_INK_STD_DEV = 14f
+    const val INK_CONTRAST_DELTA = 28f
+    const val MIN_INK_CONTRAST_RATIO = 0.015f
+    const val DARK_BG_MEAN_THRESHOLD = 45f
+    const val BRIGHT_INK_THRESHOLD = 120f
+    const val MIN_DARK_BG_BRIGHT_INK_RATIO = 0.015f
+
     private val SPECIAL_TOKEN_REGEX = Regex("^(\\[[A-Z0-9_]+]|<[^>]+>)$")
     private val MULTI_DOT_REGEX = Regex("(\\.{2,}|．{2,}|・{3,})")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
@@ -28,6 +38,14 @@ internal object MangaOcrPostProcessor {
     data class TokenPrediction(
         val tokenId: Int,
         val probability: Float,
+    )
+
+    data class InkContrastMetrics(
+        val mean: Float,
+        val stdDev: Float,
+        val contrastRatio: Float,
+        val brightInkRatio: Float,
+        val hasSufficientContrast: Boolean,
     )
 
     fun parseVocab(lines: Sequence<String>): List<String> {
@@ -239,5 +257,114 @@ internal object MangaOcrPostProcessor {
         }
 
         return false
+    }
+
+    /**
+     * Inspects the inner 80% core (`x in 10%..90%`, `y in 10%..90%`) of a grayscale crop (`0..255` or `-1..1`)
+     * so solid-black panel borders, blank margins, and edge bleed never trigger Manga-OCR's memorized blank phrase.
+     */
+    fun hasSufficientInkContrast(
+        grayPixels224: FloatArray,
+        width: Int = 224,
+        height: Int = 224,
+    ): Boolean {
+        return analyzeInkContrast(grayPixels224, width, height).hasSufficientContrast
+    }
+
+    fun analyzeInkContrast(
+        grayPixels224: FloatArray,
+        width: Int = 224,
+        height: Int = 224,
+    ): InkContrastMetrics {
+        val totalPixels = width * height
+        if (width <= 0 || height <= 0 || grayPixels224.size < totalPixels) {
+            return InkContrastMetrics(
+                mean = 0f,
+                stdDev = 0f,
+                contrastRatio = 0f,
+                brightInkRatio = 0f,
+                hasSufficientContrast = false,
+            )
+        }
+
+        val marginX = (width * INNER_CORE_BORDER_RATIO).toInt()
+        val marginY = (height * INNER_CORE_BORDER_RATIO).toInt()
+        val xStart = marginX.coerceIn(0, width - 1)
+        val xEnd = (width - marginX).coerceIn(xStart + 1, width)
+        val yStart = marginY.coerceIn(0, height - 1)
+        val yEnd = (height - marginY).coerceIn(yStart + 1, height)
+        val innerCount = (xEnd - xStart) * (yEnd - yStart)
+        if (innerCount <= 0) {
+            return InkContrastMetrics(
+                mean = 0f,
+                stdDev = 0f,
+                contrastRatio = 0f,
+                brightInkRatio = 0f,
+                hasSufficientContrast = false,
+            )
+        }
+
+        var minRaw = Float.POSITIVE_INFINITY
+        var maxRaw = Float.NEGATIVE_INFINITY
+        for (i in 0 until totalPixels) {
+            val v = grayPixels224[i]
+            if (v < minRaw) minRaw = v
+            if (v > maxRaw) maxRaw = v
+        }
+        val isNormalizedSigned = minRaw < -0.01f && maxRaw <= 1.01f
+
+        var sum = 0.0
+        for (y in yStart until yEnd) {
+            val rowOffset = y * width
+            for (x in xStart until xEnd) {
+                val v = toGrayscale255(grayPixels224[rowOffset + x], isNormalizedSigned)
+                sum += v.toDouble()
+            }
+        }
+        val mean = (sum / innerCount.toDouble()).toFloat()
+
+        var varianceSum = 0.0
+        var contrastPixels = 0
+        var brightPixels = 0
+        for (y in yStart until yEnd) {
+            val rowOffset = y * width
+            for (x in xStart until xEnd) {
+                val v = toGrayscale255(grayPixels224[rowOffset + x], isNormalizedSigned)
+                val diff = abs(v - mean)
+                varianceSum += (diff * diff).toDouble()
+                if (diff >= INK_CONTRAST_DELTA) {
+                    contrastPixels++
+                }
+                if (v > BRIGHT_INK_THRESHOLD) {
+                    brightPixels++
+                }
+            }
+        }
+
+        val stdDev = sqrt(varianceSum / innerCount.toDouble()).toFloat()
+        val contrastRatio = contrastPixels.toFloat() / innerCount.toFloat()
+        val brightInkRatio = brightPixels.toFloat() / innerCount.toFloat()
+
+        val lacksDarkBgBrightStrokes = mean < DARK_BG_MEAN_THRESHOLD &&
+            brightInkRatio < MIN_DARK_BG_BRIGHT_INK_RATIO
+        val sufficient = stdDev >= MIN_INK_STD_DEV &&
+            contrastRatio >= MIN_INK_CONTRAST_RATIO &&
+            !lacksDarkBgBrightStrokes
+
+        return InkContrastMetrics(
+            mean = mean,
+            stdDev = stdDev,
+            contrastRatio = contrastRatio,
+            brightInkRatio = brightInkRatio,
+            hasSufficientContrast = sufficient,
+        )
+    }
+
+    private fun toGrayscale255(value: Float, isNormalizedSigned: Boolean): Float {
+        return if (isNormalizedSigned) {
+            ((value * 0.5f + 0.5f) * 255f).coerceIn(0f, 255f)
+        } else {
+            value.coerceIn(0f, 255f)
+        }
     }
 }

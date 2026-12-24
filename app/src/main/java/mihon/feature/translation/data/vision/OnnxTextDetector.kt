@@ -37,7 +37,7 @@ import kotlin.time.TimeSource
 class OnnxTextDetector(
     private val modelManager: TranslationModelManager,
     @AppCoroutineScope private val appScope: kotlinx.coroutines.CoroutineScope,
-    private val debugLogger: TranslationDebugLogger? = null,
+    private val debugLogger: TranslationDebugLogger,
 ) : TextDetector {
 
     private val sessionMutex = Mutex()
@@ -95,7 +95,7 @@ class OnnxTextDetector(
         )
 
         val elapsedMs = startMark.elapsedNow().inWholeMilliseconds
-        debugLogger?.info(STAGE) {
+        debugLogger.info(STAGE) {
             "Detected ${finalBlocks.size} text blocks (raw=${allDetections.size}, tiles=${tiles.size}) " +
                 "on ${width}x$height in ${elapsedMs}ms"
         }
@@ -143,7 +143,7 @@ class OnnxTextDetector(
             cachedSession = session
             loadedVersion = currentVersion
             loadedFilePath = modelFile.absolutePath
-            debugLogger?.info(STAGE) {
+            debugLogger.info(STAGE) {
                 val inputsDesc = session.inputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
                 val outputsDesc = session.outputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
                 "Loaded detector_int8.onnx in ${loadMark.elapsedNow().inWholeMilliseconds}ms | " +

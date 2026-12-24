@@ -9,17 +9,25 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import mihon.feature.translation.data.TranslationPreferences
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -194,5 +202,108 @@ class TranslationModelManagerTest {
         manager.isDetectorReady shouldBe false
         manager.modelVersion.value shouldBeGreaterThan versionAfterImport
         changedEvents.size shouldBe 2
+    }
+
+    @Test
+    fun `auto-retries transient mid-stream IOException and resumes from partial file via HTTP 206 Range`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val modelsDir = File(tempDir, "auto_retry_models")
+        val preferences = TranslationPreferences(InMemoryPreferenceStore())
+
+        // Build a 128 KB payload starting with GGUF magic bytes
+        val fullPayload = ByteArray(128 * 1024) { idx ->
+            when (idx) {
+                0 -> 'G'.code.toByte()
+                1 -> 'G'.code.toByte()
+                2 -> 'U'.code.toByte()
+                3 -> 'F'.code.toByte()
+                else -> ((idx * 13 + 5) and 0xFF).toByte()
+            }
+        }
+        val validSha = sha256Hex(fullPayload)
+        val firstDropAt = 40 * 1024
+        val secondDropAt = 90 * 1024
+
+        val capturedRanges = mutableListOf<String?>()
+        var callCount = 0
+
+        val client = clientWithHandler { req ->
+            callCount++
+            val rangeHeader = req.header("Range")
+            capturedRanges.add(rangeHeader)
+
+            when (callCount) {
+                1 -> {
+                    val partial = fullPayload.copyOfRange(0, firstDropAt)
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(abortingResponseBody(partial, fullPayload.size.toLong()))
+                        .build()
+                }
+                2 -> {
+                    val partial = fullPayload.copyOfRange(firstDropAt, secondDropAt)
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .body(abortingResponseBody(partial, (fullPayload.size - firstDropAt).toLong()))
+                        .build()
+                }
+                else -> {
+                    val remaining = fullPayload.copyOfRange(secondDropAt, fullPayload.size)
+                    binaryResponse(req, 206, remaining)
+                }
+            }
+        }
+
+        val manager = TranslationModelManager(
+            modelsDir = modelsDir,
+            client = client,
+            preferences = preferences,
+            parentScope = backgroundScope,
+            openUriInputStream = { null },
+            dispatcher = dispatcher,
+            expectedSha256Provider = { id ->
+                if (id == TranslationModelId.LOCAL_LLM_SAKURA_1_5B) validSha else id.sha256
+            },
+        )
+
+        manager.downloadModelAwait(TranslationModelId.LOCAL_LLM_SAKURA_1_5B) shouldBe true
+        callCount shouldBe 3
+        capturedRanges shouldBe listOf(null, "bytes=$firstDropAt-", "bytes=$secondDropAt-")
+        manager.isLocalLlmReady shouldBe true
+        File(modelsDir, "${TranslationModelId.LOCAL_LLM_SAKURA_1_5B.localFileName}.part").exists() shouldBe false
+        manager.getModelFile(TranslationModelId.LOCAL_LLM_SAKURA_1_5B)?.readBytes() shouldBe fullPayload
+    }
+
+    private fun abortingResponseBody(bytesBeforeAbort: ByteArray, advertisedContentLength: Long): ResponseBody {
+        val mediaType: MediaType = "application/octet-stream".toMediaType()
+        val source = object : Source {
+            private var offset = 0
+
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (offset < bytesBeforeAbort.size) {
+                    val toCopy = minOf(byteCount.toInt(), bytesBeforeAbort.size - offset)
+                    sink.write(bytesBeforeAbort, offset, toCopy)
+                    offset += toCopy
+                    return toCopy.toLong()
+                }
+                throw IOException("Software caused connection abort")
+            }
+
+            override fun timeout(): Timeout = Timeout.NONE
+
+            override fun close() = Unit
+        }
+        val buffered: BufferedSource = source.buffer()
+        return object : ResponseBody() {
+            override fun contentType(): MediaType = mediaType
+            override fun contentLength(): Long = advertisedContentLength
+            override fun source(): BufferedSource = buffered
+        }
     }
 }
