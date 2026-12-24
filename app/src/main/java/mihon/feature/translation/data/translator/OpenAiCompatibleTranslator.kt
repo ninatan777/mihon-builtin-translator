@@ -55,13 +55,19 @@ class OpenAiCompatibleTranslator(
         val apiKey = preferences.cloudApiKey.get().trim()
         if (apiKey.isEmpty()) {
             return TranslationBatchResult.Failure(
-                TranslationFailure.AuthError("Cloud API key is not configured"),
+                TranslationFailure.AuthError(
+                    message = "Cloud API key is not configured",
+                    isMissingApiKey = true,
+                ),
             )
         }
 
         val endpointUrl = buildCompletionsEndpoint(preferences.cloudBaseUrl.get())
             ?: return TranslationBatchResult.Failure(
-                TranslationFailure.Unknown("Invalid cloud API Base URL"),
+                TranslationFailure.Unknown(
+                    message = "Invalid cloud API Base URL",
+                    isInvalidBaseUrl = true,
+                ),
             )
 
         val requestPayload = ChatCompletionRequest(
@@ -213,9 +219,15 @@ class OpenAiCompatibleTranslator(
             (statusCode == 400 || statusCode == 422 || statusCode == 451) && isContentFilterIndicator(body) ->
                 TranslationFailure.ContentFiltered(detail ?: "Request blocked by provider content filter")
             statusCode in 500..599 ->
-                TranslationFailure.NetworkError(detail ?: "Provider server error (HTTP $statusCode)")
+                TranslationFailure.NetworkError(
+                    message = detail ?: "Provider server error (HTTP $statusCode)",
+                    statusCode = statusCode,
+                )
             else ->
-                TranslationFailure.Unknown(detail ?: "HTTP $statusCode")
+                TranslationFailure.Unknown(
+                    message = detail ?: "HTTP $statusCode",
+                    statusCode = statusCode,
+                )
         }
     }
 

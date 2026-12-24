@@ -367,7 +367,10 @@ class TranslationCoordinator(
         }
 
         if (!textDetector.isAvailable || !ocrEngine.isAvailable) {
-            page.translationStateFlow.value = TranslationStatus.Unavailable(OCR_MODELS_PENDING_REASON)
+            page.translationStateFlow.value = TranslationStatus.Unavailable(
+                reason = OCR_MODELS_PENDING_REASON,
+                kind = TranslationStatus.UnavailableReason.OCR_MODELS_PENDING,
+            )
             return@withContext
         }
 
@@ -457,18 +460,23 @@ class TranslationCoordinator(
                 is TranslationBatchResult.Failure -> {
                     when (val error = batchResult.error) {
                         is TranslationFailure.LocalModelUnavailable -> {
-                            page.translationStateFlow.value = TranslationStatus.Unavailable(error.message)
+                            page.translationStateFlow.value = TranslationStatus.Unavailable(
+                                reason = error.message,
+                                kind = TranslationStatus.UnavailableReason.LOCAL_MODEL_PENDING,
+                            )
                         }
                         is TranslationFailure.ContentFiltered -> {
                             page.translationStateFlow.value = TranslationStatus.Error(
                                 message = error.message,
                                 isContentFiltered = true,
+                                failure = error,
                             )
                         }
                         else -> {
                             page.translationStateFlow.value = TranslationStatus.Error(
                                 message = error.message,
                                 isContentFiltered = false,
+                                failure = error,
                             )
                         }
                     }

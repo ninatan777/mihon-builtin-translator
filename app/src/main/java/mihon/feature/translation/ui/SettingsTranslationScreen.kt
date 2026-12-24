@@ -56,11 +56,10 @@ import mihon.feature.translation.domain.model.TranslationStyle
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.roundedfilled.Visibility
 import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
-import tachiyomi.core.common.i18n.pluralStringResource
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.BaseSliderItem
-import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
 import java.text.NumberFormat
@@ -96,7 +95,13 @@ data object SettingsTranslationScreen : SearchableSettings {
                 preference = translationPreferences.preloadPages,
                 valueRange = TranslationPreferences.MIN_PRELOAD_PAGES..TranslationPreferences.MAX_PRELOAD_PAGES,
                 title = stringResource(MR.strings.pref_translation_preload_pages),
-                valueText = { pluralStringResource(MR.plurals.pref_pages, it, it) },
+                valueText = { count ->
+                    if (count == 0) {
+                        stringResource(MR.strings.pref_translation_preload_pages_off)
+                    } else {
+                        stringResource(MR.strings.pref_translation_preload_pages_value, count)
+                    }
+                },
             ),
             Preference.PreferenceItem.ListPreference(
                 preference = translationPreferences.engineMode,
@@ -234,7 +239,7 @@ data object SettingsTranslationScreen : SearchableSettings {
             )
             is ConnectionTestState.Failure -> stringResource(
                 MR.strings.pref_translation_test_connection_failed,
-                state.message,
+                formatTranslationFailure(state.error),
             )
         }
 
@@ -286,11 +291,7 @@ data object SettingsTranslationScreen : SearchableSettings {
                             val outcome = cloudTranslator.testConnection()
                             connectionTestState = outcome.fold(
                                 onSuccess = { ConnectionTestState.Success(it) },
-                                onFailure = { error ->
-                                    ConnectionTestState.Failure(
-                                        error.message?.takeIf { it.isNotBlank() } ?: "Unknown error",
-                                    )
-                                },
+                                onFailure = { error -> ConnectionTestState.Failure(error) },
                             )
                         }
                     },
@@ -348,9 +349,8 @@ data object SettingsTranslationScreen : SearchableSettings {
                             try {
                                 val deletedCount = translationCache.clear()
                                 context.toast(
-                                    context.pluralStringResource(
-                                        MR.plurals.cache_deleted,
-                                        deletedCount,
+                                    context.stringResource(
+                                        MR.strings.pref_translation_cache_cleared,
                                         deletedCount,
                                     ),
                                 )
@@ -382,7 +382,7 @@ data object SettingsTranslationScreen : SearchableSettings {
         data object Idle : ConnectionTestState
         data object Testing : ConnectionTestState
         data class Success(val result: OpenAiCompatibleTranslator.TestConnectionResult) : ConnectionTestState
-        data class Failure(val message: String) : ConnectionTestState
+        data class Failure(val error: Throwable) : ConnectionTestState
     }
 }
 

@@ -144,6 +144,8 @@ import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.core.metro.metroGraph
 import mihon.feature.translation.domain.model.TranslationStatus
+import mihon.feature.translation.ui.formatStatusPillError
+import mihon.feature.translation.ui.formatStatusPillUnavailable
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.pluralStringResource
 import tachiyomi.core.common.i18n.stringResource
@@ -1174,16 +1176,8 @@ private fun ReaderTranslationStatusPill(
                 else -> MR.strings.translation_status_ready_cloud
             },
         )
-        is TranslationStatus.Unavailable -> tachiyomi.presentation.core.i18n.stringResource(
-            MR.strings.translation_status_ocr_pending,
-        )
-        is TranslationStatus.Error -> tachiyomi.presentation.core.i18n.stringResource(
-            if (status.isContentFiltered) {
-                MR.strings.translation_status_content_filtered
-            } else {
-                MR.strings.translation_status_error
-            },
-        )
+        is TranslationStatus.Unavailable -> formatStatusPillUnavailable(status)
+        is TranslationStatus.Error -> formatStatusPillError(status)
     }
 
     val containerColor = when (status) {

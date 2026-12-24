@@ -1118,6 +1118,8 @@
     <string name="pref_translation_auto_enable_ja">Auto-enable for Japanese sources</string>
     <string name="pref_translation_auto_enable_ja_summary">Automatically enable translation when opening chapters from Japanese sources</string>
     <string name="pref_translation_preload_pages">Preload pages ahead</string>
+    <string name="pref_translation_preload_pages_off">Off</string>
+    <string name="pref_translation_preload_pages_value">%1$d pages</string>
     <string name="pref_translation_engine_mode">Translation engine mode</string>
     <string name="pref_translation_engine_cloud_with_fallback">Cloud API with local fallback</string>
     <string name="pref_translation_engine_cloud_only">Cloud API only</string>
@@ -1154,6 +1156,7 @@
     <string name="pref_translation_reset_usage_stats">Reset usage statistics</string>
     <string name="pref_translation_usage_stats_reset_done">Translation usage statistics reset</string>
     <string name="pref_translation_clear_cache">Clear translation cache</string>
+    <string name="pref_translation_cache_cleared">Translation cache cleared (%1$d entries)</string>
     <string name="pref_translation_models_card_title">On-device model slots</string>
     <string name="pref_translation_model_m2_title">On-device Text Detector and Manga OCR (ONNX)</string>
     <string name="pref_translation_model_m2_status">Milestone 2 slot — engine interface ready; ONNX model runtime pending</string>
@@ -1175,6 +1178,20 @@
     <string name="translation_status_showing_original">Original</string>
     <string name="translation_status_no_text">No text</string>
     <string name="translation_status_ocr_pending">OCR models pending</string>
+    <string name="translation_status_local_model_pending">Local model pending</string>
     <string name="translation_status_content_filtered">Content filtered</string>
+    <string name="translation_status_auth_error">API key error</string>
+    <string name="translation_status_rate_limited">Rate limited</string>
+    <string name="translation_status_network_error">Network error</string>
     <string name="translation_status_error">Translation error</string>
+    <string name="translation_error_api_key_missing">Cloud API key is not configured</string>
+    <string name="translation_error_auth_failed">API key authentication failed (HTTP 401/403)</string>
+    <string name="translation_error_rate_limited">Rate limit exceeded (HTTP 429), please retry later</string>
+    <string name="translation_error_content_filtered">Blocked by provider content filter</string>
+    <string name="translation_error_server_http">Provider server error (HTTP %1$d)</string>
+    <string name="translation_error_network">Network request failed, check connection or Base URL</string>
+    <string name="translation_error_parse">Failed to parse model translation output</string>
+    <string name="translation_error_local_model_unavailable">Local Sakura-1.5B model is not installed yet (M3)</string>
+    <string name="translation_error_http">Request failed (HTTP %1$d)</string>
+    <string name="translation_error_unknown">Translation request failed</string>
 </resources>

@@ -131,9 +131,18 @@ class OpenAiCompatibleTranslatorTest {
         val noKeyTranslator = translatorWithInterceptor(createPreferences(apiKey = "  ")) { request ->
             jsonResponse(request, 200, "{}")
         }
-        noKeyTranslator.translatePage(sampleBlocks(), TranslationContext())
+        val missingKeyError = noKeyTranslator.translatePage(sampleBlocks(), TranslationContext())
             .shouldBeInstanceOf<TranslationBatchResult.Failure>()
             .error.shouldBeInstanceOf<TranslationFailure.AuthError>()
+        missingKeyError.isMissingApiKey shouldBe true
+
+        val badUrlTranslator = translatorWithInterceptor(createPreferences(baseUrl = "not-a-url")) { request ->
+            jsonResponse(request, 200, "{}")
+        }
+        val badUrlError = badUrlTranslator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.Unknown>()
+        badUrlError.isInvalidBaseUrl shouldBe true
 
         for (status in listOf(401, 403)) {
             val translator = translatorWithInterceptor { request ->

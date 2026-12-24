@@ -8,6 +8,7 @@ sealed class TranslationFailure(
     data class AuthError(
         override val message: String = "Authentication failed",
         override val cause: Throwable? = null,
+        val isMissingApiKey: Boolean = false,
     ) : TranslationFailure(message, cause)
 
     data class RateLimited(
@@ -23,6 +24,7 @@ sealed class TranslationFailure(
     data class NetworkError(
         override val message: String = "Network error",
         override val cause: Throwable? = null,
+        val statusCode: Int? = null,
     ) : TranslationFailure(message, cause)
 
     data class ParseError(
@@ -38,5 +40,7 @@ sealed class TranslationFailure(
     data class Unknown(
         override val message: String = "Translation failed",
         override val cause: Throwable? = null,
+        val isInvalidBaseUrl: Boolean = false,
+        val statusCode: Int? = null,
     ) : TranslationFailure(message, cause)
 }
