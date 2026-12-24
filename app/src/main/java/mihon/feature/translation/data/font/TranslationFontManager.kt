@@ -103,7 +103,7 @@ class TranslationFontManager internal constructor(
                         if (read == 0) continue
                         totalWritten += read
                         if (totalWritten > MAX_FONT_FILE_BYTES) {
-                            throw InvalidFontException("Font file exceeds 64 MB limit")
+                            throw InvalidFontException("Font file exceeds 160 MB limit")
                         }
                         digest.update(buffer, 0, read)
                         dst.write(buffer, 0, read)
@@ -238,7 +238,7 @@ class TranslationFontManager internal constructor(
         private const val HASH_DELIMITER = "__"
         private const val BUFFER_SIZE = 32 * 1024
         private const val MIN_FONT_FILE_BYTES = 64L
-        private const val MAX_FONT_FILE_BYTES = 64L * 1024L * 1024L
+        const val MAX_FONT_FILE_BYTES = 160L * 1024L * 1024L
 
         internal fun hasSupportedFontHeader(file: File): Boolean {
             if (!file.isFile || file.length() < 4L) return false
@@ -306,8 +306,13 @@ class TranslationFontManager internal constructor(
         }
 
         private fun loadAndroidTypeface(file: File): Typeface? {
-            val typeface = Typeface.createFromFile(file)
-            return typeface?.takeIf { it !== Typeface.DEFAULT }
+            val fromBuilder = try {
+                Typeface.Builder(file).build()?.takeIf { it !== Typeface.DEFAULT }
+            } catch (_: Throwable) {
+                null
+            }
+            if (fromBuilder != null) return fromBuilder
+            return Typeface.createFromFile(file)?.takeIf { it !== Typeface.DEFAULT }
         }
 
         private fun queryDisplayName(context: Context, uriString: String): String? {

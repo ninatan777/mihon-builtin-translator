@@ -38,6 +38,7 @@ import eu.kanade.domain.track.model.AutoTrackState
 import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
+import eu.kanade.presentation.manga.components.ChapterPretranslateAction
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
@@ -78,8 +79,10 @@ import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.domain.chapter.interactor.FilterChaptersForDownload
 import mihon.domain.source.interactor.UpdateMangaFromRemote
+import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.data.model.TranslationModelManager
 import mihon.feature.translation.data.pretranslate.ChapterPretranslateManager
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateState
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
@@ -146,6 +149,7 @@ class MangaViewModel(
     private val sourceManager: SourceManager,
     private val refreshTracks: RefreshTracks,
     private val coverCache: CoverCache,
+    private val translationPreferences: TranslationPreferences,
     private val chapterPretranslateManager: ChapterPretranslateManager,
     private val translationModelManager: TranslationModelManager,
 ) : ViewModel() {
@@ -200,6 +204,7 @@ class MangaViewModel(
     // Progress ticks often, so only the download indicators that read it recompose instead of every tick rebuilding
     // the chapter list
     private val downloadProgress = mutableStateMapOf<Long, Int>()
+    private val chapterPretranslateStates = mutableStateMapOf<Long, ChapterPretranslateState>()
 
     // A finished chapter leaves the queue, and its last status change can be lost with it, so its state is left to
     // the queried item once it's no longer queued
@@ -260,17 +265,29 @@ class MangaViewModel(
         .distinctUntilChanged()
         .onStart { emit(0 to false) }
 
+    private val translationEnabledForManga = mangaAndChapters
+        .flatMapLatest { info ->
+            translationPreferences.isEnabledForMangaFlow(info.manga.id, info.source.language)
+        }
+        .distinctUntilChanged()
+        .onStart { emit(false) }
+
     val state: StateFlow<State> = combine(
         mangaAndChapters,
         scanlators,
         trackers,
-        combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), ::Pair),
+        combine(
+            selectedChapterIds,
+            queuedDownloadStates.pausedWhileUnsubscribed(),
+            translationEnabledForManga,
+            ::Triple,
+        ),
         combine(dialog, isRefreshingData, basePreferences.downloadedOnly.changes(), ::Triple),
     ) {
             mangaAndChapters,
             (availableScanlators, excludedScanlators),
             (trackingCount, hasLoggedInTrackers),
-            (selectedIds, downloads),
+            (selectedIds, downloads, translationEnabled),
             (dialog, isRefreshingData, downloadedOnly),
         ->
         State.Success(
@@ -295,6 +312,7 @@ class MangaViewModel(
             dialog = dialog,
             hideMissingChapters = hideMissingChapters,
             downloadedOnly = downloadedOnly,
+            translationEnabled = translationEnabled,
         )
     }
         // Composition would otherwise build these on first read, on the main thread, for every new state
@@ -322,6 +340,13 @@ class MangaViewModel(
                 .filter { it.manga.id == mangaId }
                 .catch { logcat(LogPriority.ERROR, it) }
                 .collect { downloadProgress[it.chapter.id] = it.progress }
+        }
+        viewModelScope.launch {
+            chapterPretranslateManager.chapterStates
+                .collect { latest ->
+                    chapterPretranslateStates.clear()
+                    chapterPretranslateStates.putAll(latest)
+                }
         }
 
         viewModelScope.launch {
@@ -800,6 +825,22 @@ class MangaViewModel(
         }
     }
 
+    fun getChapterPretranslateState(chapterId: Long): ChapterPretranslateState {
+        return chapterPretranslateStates[chapterId] ?: ChapterPretranslateState.Idle
+    }
+
+    fun runChapterPretranslateAction(chapter: Chapter, action: ChapterPretranslateAction) {
+        when (action) {
+            ChapterPretranslateAction.START -> {
+                translationPreferences.unmarkChapterPretranslated(mangaId, chapter.id)
+                pretranslateChapters(listOf(chapter))
+            }
+            ChapterPretranslateAction.CANCEL -> {
+                chapterPretranslateManager.cancelChapter(chapter.id)
+            }
+        }
+    }
+
     /**
      * Mark the selected chapter list as read/unread.
      * @param chapters the list of selected chapters.
@@ -1160,6 +1201,7 @@ class MangaViewModel(
             val dialog: Dialog? = null,
             val hideMissingChapters: Boolean = false,
             val downloadedOnly: Boolean = false,
+            val translationEnabled: Boolean = false,
         ) : State {
             val processedChapters by lazy {
                 chapters.applyFilters(manga).toList()

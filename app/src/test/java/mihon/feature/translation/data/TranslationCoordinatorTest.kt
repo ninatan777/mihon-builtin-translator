@@ -620,4 +620,120 @@ class TranslationCoordinatorTest {
             pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
             sentToLlm.size shouldBe 1
         }
+
+    @Test
+    fun `extends preload past NoText pages only for already-Ready images and enforces +4 extension cap`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+
+            val dialogueBlock = TextBlock(
+                id = 1,
+                left = 20f,
+                top = 20f,
+                right = 120f,
+                bottom = 200f,
+                isVertical = true,
+                originalText = "台詞があります",
+            )
+
+            // Track which page indices have text via distinct fake Bitmap instances per page
+            val bitmapsByPageIndex = HashMap<Int, Bitmap>()
+            val noTextPageIndices = HashSet<Int>()
+
+            fun bitmapForBytes(bytes: ByteArray): Bitmap {
+                val pageIdx = bytes.decodeToString().substringAfterLast('-').toInt()
+                return bitmapsByPageIndex.getOrPut(pageIdx) {
+                    mockk(relaxed = true) {
+                        every { width } returns 800
+                        every { height } returns 1200
+                    }
+                }
+            }
+
+            coEvery { detector.detect(any()) } answers {
+                val bmp = firstArg<Bitmap>()
+                val idx = bitmapsByPageIndex.entries.first { it.value === bmp }.key
+                if (idx in noTextPageIndices) emptyList() else listOf(dialogueBlock)
+            }
+            coEvery { ocr.recognize(any(), any(), any()) } returns listOf(dialogueBlock)
+            coEvery { translator.translatePage(any(), any()) } returns TranslationBatchResult.Success(
+                translations = mapOf(1 to "有台词"),
+                engineUsed = "deepseek-chat",
+            )
+            coEvery { typesetter.render(any(), any(), any(), any()) } answers { firstArg() }
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(2)
+            }
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = makeCache(),
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = ::bitmapForBytes,
+                encodeBitmap = { "rendered".encodeToByteArray() },
+            )
+
+            // Subcase A: Pages 1 and 2 are NoText, while Page 3 & 4 are still downloading -> do NOT stall/enqueue P3/P4
+            val downloadingChapter = makeChapterPages(chapterId = 301L, count = 6)
+            noTextPageIndices.clear()
+            noTextPageIndices.addAll(listOf(1, 2))
+            downloadingChapter[3].status = Page.State.DownloadImage
+            downloadingChapter[4].status = Page.State.DownloadImage
+
+            coordinator.onPageSelected(downloadingChapter, currentIndex = 0, mangaId = 12L, mangaTitle = "Lookahead")
+            advanceUntilIdle()
+
+            downloadingChapter[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            downloadingChapter[1].translationStateFlow.value shouldBe TranslationStatus.NoText
+            downloadingChapter[2].translationStateFlow.value shouldBe TranslationStatus.NoText
+            downloadingChapter[3].translationStateFlow.value shouldBe TranslationStatus.Idle
+            downloadingChapter[4].translationStateFlow.value shouldBe TranslationStatus.Idle
+
+            // Subcase B: Pages 1 and 2 are NoText, Pages 3 and 4 are already Ready -> extends lookahead to P3 and P4
+            val readyChapter = makeChapterPages(chapterId = 302L, count = 6)
+            coordinator.onPageSelected(readyChapter, currentIndex = 0, mangaId = 12L, mangaTitle = "Lookahead")
+            advanceUntilIdle()
+
+            readyChapter[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            readyChapter[1].translationStateFlow.value shouldBe TranslationStatus.NoText
+            readyChapter[2].translationStateFlow.value shouldBe TranslationStatus.NoText
+            readyChapter[3].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            readyChapter[4].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            // Stop once preloadPages (2) non-NoText lookahead pages (P3 & P4) are ready -> P5 remains Idle
+            readyChapter[5].translationStateFlow.value shouldBe TranslationStatus.Idle
+
+            // Subcase C: +4 safety cap (preloadPages=2 -> max index = 0 + 2 + 4 = 6; index 7 is never scanned)
+            val allIllustrationsChapter = makeChapterPages(chapterId = 303L, count = 9).onEach { p ->
+                val uniqueBytes = "ch303-unique-page-${p.index}".encodeToByteArray()
+                p.stream = { ByteArrayInputStream(uniqueBytes) }
+            }
+            noTextPageIndices.clear()
+            noTextPageIndices.addAll(1..6)
+
+            coordinator.onPageSelected(
+                allIllustrationsChapter,
+                currentIndex = 0,
+                mangaId = 12L,
+                mangaTitle = "Lookahead",
+            )
+            advanceUntilIdle()
+
+            for (idx in 1..6) {
+                allIllustrationsChapter[idx].translationStateFlow.value shouldBe TranslationStatus.NoText
+            }
+            allIllustrationsChapter[7].translationStateFlow.value shouldBe TranslationStatus.Idle
+            allIllustrationsChapter[8].translationStateFlow.value shouldBe TranslationStatus.Idle
+        }
 }

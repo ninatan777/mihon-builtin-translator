@@ -48,6 +48,7 @@ import androidx.compose.ui.util.fastMap
 import eu.kanade.presentation.components.relativeDateText
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterHeader
+import eu.kanade.presentation.manga.components.ChapterPretranslateAction
 import eu.kanade.presentation.manga.components.ExpandableMangaDescription
 import eu.kanade.presentation.manga.components.MangaActionRow
 import eu.kanade.presentation.manga.components.MangaBottomActionMenu
@@ -62,6 +63,7 @@ import eu.kanade.tachiyomi.source.getNameForMangaInfo
 import eu.kanade.tachiyomi.ui.manga.ChapterList
 import eu.kanade.tachiyomi.ui.manga.MangaViewModel
 import eu.kanade.tachiyomi.util.system.copyToClipboard
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateState
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
 import tachiyomi.domain.chapter.model.Chapter
@@ -91,6 +93,8 @@ fun MangaScreen(
     onChapterClicked: (Chapter) -> Unit,
     onDownloadChapter: ((List<ChapterList.Item>, ChapterDownloadAction) -> Unit)?,
     downloadProgressProvider: (chapterId: Long) -> Int,
+    onPretranslateChapter: ((Chapter, ChapterPretranslateAction) -> Unit)? = null,
+    pretranslateStateProvider: (chapterId: Long) -> ChapterPretranslateState = { ChapterPretranslateState.Idle },
     onAddToLibraryClicked: () -> Unit,
     onWebViewClicked: (() -> Unit)?,
     onWebViewLongClicked: (() -> Unit)?,
@@ -148,6 +152,8 @@ fun MangaScreen(
             onChapterClicked = onChapterClicked,
             onDownloadChapter = onDownloadChapter,
             downloadProgressProvider = downloadProgressProvider,
+            onPretranslateChapter = onPretranslateChapter,
+            pretranslateStateProvider = pretranslateStateProvider,
             onAddToLibraryClicked = onAddToLibraryClicked,
             onWebViewClicked = onWebViewClicked,
             onWebViewLongClicked = onWebViewLongClicked,
@@ -186,6 +192,8 @@ fun MangaScreen(
             onChapterClicked = onChapterClicked,
             onDownloadChapter = onDownloadChapter,
             downloadProgressProvider = downloadProgressProvider,
+            onPretranslateChapter = onPretranslateChapter,
+            pretranslateStateProvider = pretranslateStateProvider,
             onAddToLibraryClicked = onAddToLibraryClicked,
             onWebViewClicked = onWebViewClicked,
             onWebViewLongClicked = onWebViewLongClicked,
@@ -227,6 +235,8 @@ private fun MangaScreenSmallImpl(
     onChapterClicked: (Chapter) -> Unit,
     onDownloadChapter: ((List<ChapterList.Item>, ChapterDownloadAction) -> Unit)?,
     downloadProgressProvider: (chapterId: Long) -> Int,
+    onPretranslateChapter: ((Chapter, ChapterPretranslateAction) -> Unit)? = null,
+    pretranslateStateProvider: (chapterId: Long) -> ChapterPretranslateState = { ChapterPretranslateState.Idle },
     onAddToLibraryClicked: () -> Unit,
     onWebViewClicked: (() -> Unit)?,
     onWebViewLongClicked: (() -> Unit)?,
@@ -437,11 +447,14 @@ private fun MangaScreenSmallImpl(
                         manga = state.manga,
                         chapters = listItem,
                         isAnyChapterSelected = state.selectedChapters.isNotEmpty(),
+                        isTranslationEnabled = state.translationEnabled,
                         chapterSwipeStartAction = chapterSwipeStartAction,
                         chapterSwipeEndAction = chapterSwipeEndAction,
                         onChapterClicked = onChapterClicked,
                         onDownloadChapter = onDownloadChapter,
                         downloadProgressProvider = downloadProgressProvider,
+                        onPretranslateChapter = onPretranslateChapter,
+                        pretranslateStateProvider = pretranslateStateProvider,
                         onChapterSelected = onChapterSelected,
                         onChapterSwipe = onChapterSwipe,
                         thumbnailRatio = state.chapterThumbnailRatio,
@@ -463,6 +476,8 @@ fun MangaScreenLargeImpl(
     onChapterClicked: (Chapter) -> Unit,
     onDownloadChapter: ((List<ChapterList.Item>, ChapterDownloadAction) -> Unit)?,
     downloadProgressProvider: (chapterId: Long) -> Int,
+    onPretranslateChapter: ((Chapter, ChapterPretranslateAction) -> Unit)? = null,
+    pretranslateStateProvider: (chapterId: Long) -> ChapterPretranslateState = { ChapterPretranslateState.Idle },
     onAddToLibraryClicked: () -> Unit,
     onWebViewClicked: (() -> Unit)?,
     onWebViewLongClicked: (() -> Unit)?,
@@ -666,11 +681,14 @@ fun MangaScreenLargeImpl(
                                 manga = state.manga,
                                 chapters = listItem,
                                 isAnyChapterSelected = state.selectedChapters.isNotEmpty(),
+                                isTranslationEnabled = state.translationEnabled,
                                 chapterSwipeStartAction = chapterSwipeStartAction,
                                 chapterSwipeEndAction = chapterSwipeEndAction,
                                 onChapterClicked = onChapterClicked,
                                 onDownloadChapter = onDownloadChapter,
                                 downloadProgressProvider = downloadProgressProvider,
+                                onPretranslateChapter = onPretranslateChapter,
+                                pretranslateStateProvider = pretranslateStateProvider,
                                 onChapterSelected = onChapterSelected,
                                 onChapterSwipe = onChapterSwipe,
                                 thumbnailRatio = state.chapterThumbnailRatio,
@@ -733,11 +751,14 @@ private fun LazyListScope.sharedChapterItems(
     manga: Manga,
     chapters: List<ChapterList>,
     isAnyChapterSelected: Boolean,
+    isTranslationEnabled: Boolean,
     chapterSwipeStartAction: LibraryPreferences.ChapterSwipeAction,
     chapterSwipeEndAction: LibraryPreferences.ChapterSwipeAction,
     onChapterClicked: (Chapter) -> Unit,
     onDownloadChapter: ((List<ChapterList.Item>, ChapterDownloadAction) -> Unit)?,
     downloadProgressProvider: (chapterId: Long) -> Int,
+    onPretranslateChapter: ((Chapter, ChapterPretranslateAction) -> Unit)?,
+    pretranslateStateProvider: (chapterId: Long) -> ChapterPretranslateState,
     onChapterSelected: (ChapterList.Item, Boolean, Boolean) -> Unit,
     onChapterSwipe: (ChapterList.Item, LibraryPreferences.ChapterSwipeAction) -> Unit,
     thumbnailRatio: Float,
@@ -813,6 +834,14 @@ private fun LazyListScope.sharedChapterItems(
                     },
                     onChapterSwipe = {
                         onChapterSwipe(item, it)
+                    },
+                    pretranslateIndicatorEnabled = !isAnyChapterSelected && onPretranslateChapter != null,
+                    showPretranslateIndicatorWhenIdle = isTranslationEnabled && onPretranslateChapter != null,
+                    pretranslateStateProvider = { pretranslateStateProvider(item.id) },
+                    onPretranslateClick = if (onPretranslateChapter != null) {
+                        { action -> onPretranslateChapter(item.chapter, action) }
+                    } else {
+                        null
                     },
                 )
             }

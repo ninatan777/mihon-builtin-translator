@@ -1114,4 +1114,7 @@
     <string name="reader_translation_quick_retranslate">重译</string>
     <string name="reader_translation_quick_whitelist">白名单</string>
     <string name="reader_translation_quick_whitelisted">已护存</string>
+    <string name="chapter_pretranslated_content_desc">本话已完成预汉化</string>
+    <string name="action_re_pretranslate_chapter">重新预汉化本话</string>
+    <string name="pref_translation_comic_font_import_failed_detail">字体导入失败：%1$s</string>
 </resources>

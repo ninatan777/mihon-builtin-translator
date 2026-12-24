@@ -57,6 +57,7 @@ class TranslationCache(
     private val now: () -> Long = System::currentTimeMillis,
     private val debugLogger: TranslationDebugLogger? = null,
     private val protectedIdsProvider: () -> Set<Long> = { emptySet() },
+    private val onCacheClearedOrEvicted: (evictedMangaIds: Set<Long>?) -> Unit = {},
 ) {
 
     constructor(
@@ -65,6 +66,7 @@ class TranslationCache(
         scope: CoroutineScope,
         debugLogger: TranslationDebugLogger? = null,
         protectedIdsProvider: () -> Set<Long> = { emptySet() },
+        onCacheClearedOrEvicted: (evictedMangaIds: Set<Long>?) -> Unit = {},
     ) : this(
         rootDir = File(context.cacheDir, CACHE_DIR_NAME),
         indexDir = File(context.noBackupFilesDir, CACHE_DIR_NAME),
@@ -73,6 +75,7 @@ class TranslationCache(
         formatSize = { bytes -> Formatter.formatFileSize(context, bytes) },
         debugLogger = debugLogger,
         protectedIdsProvider = protectedIdsProvider,
+        onCacheClearedOrEvicted = onCacheClearedOrEvicted,
     )
 
     @Serializable
@@ -322,7 +325,7 @@ class TranslationCache(
     @IgnorableReturnValue
     suspend fun evictManga(mangaId: Long): Int = withContext(dispatcher) {
         if (mangaId <= 0L) return@withContext 0
-        manifestMutex.withLock {
+        val evictedCount = manifestMutex.withLock {
             ensureManifestLoadedLocked()
             val targets = manifestEntries.entries
                 .filter { (_, entry) -> entry.mangaId == mangaId }
@@ -337,6 +340,8 @@ class TranslationCache(
             debugLogger?.info(STAGE) { "Evicted manga cache mangaId=$mangaId entries=${targets.size}" }
             targets.size
         }
+        onCacheClearedOrEvicted(setOf(mangaId))
+        evictedCount
     }
 
     @IgnorableReturnValue
@@ -344,7 +349,8 @@ class TranslationCache(
         keepMangaId: Long?,
         protectedIds: Set<Long> = protectedIdsProvider(),
     ): Int = withContext(dispatcher) {
-        manifestMutex.withLock {
+        var affectedMangaIds: Set<Long> = emptySet()
+        val evictedCount = manifestMutex.withLock {
             ensureManifestLoadedLocked()
             pruneMissingDiskFilesLocked()
             val targets = manifestEntries.entries
@@ -356,10 +362,15 @@ class TranslationCache(
                 .map { it.key to it.value }
 
             if (targets.isEmpty()) return@withLock 0
+            val affected = HashSet<Long>()
             for ((key, entry) in targets) {
                 removeLayerEntry(key, entry.layer)
                 manifestEntries.remove(key)
+                if (entry.mangaId > 0L) {
+                    affected.add(entry.mangaId)
+                }
             }
+            affectedMangaIds = affected
             scheduleManifestSaveLocked()
             debugLogger?.info(STAGE) {
                 "Evicted non-protected cache keepMangaId=${keepMangaId ?: UNKNOWN_MANGA_ID} " +
@@ -367,6 +378,10 @@ class TranslationCache(
             }
             targets.size
         }
+        if (affectedMangaIds.isNotEmpty()) {
+            onCacheClearedOrEvicted(affectedMangaIds)
+        }
+        evictedCount
     }
 
     @IgnorableReturnValue
@@ -375,7 +390,8 @@ class TranslationCache(
         protectedIds: Set<Long> = protectedIdsProvider(),
     ): Int = withContext(dispatcher) {
         if (maxBytes <= 0L) return@withContext 0
-        manifestMutex.withLock {
+        var affectedMangaIds: Set<Long> = emptySet()
+        val evictedCount = manifestMutex.withLock {
             ensureManifestLoadedLocked()
             pruneMissingDiskFilesLocked()
 
@@ -393,13 +409,18 @@ class TranslationCache(
 
             var evicted = 0
             val startBytes = currentBytes
+            val affected = HashSet<Long>()
             for ((key, entry) in candidates) {
                 if (currentBytes <= targetBytes) break
                 removeLayerEntry(key, entry.layer)
                 manifestEntries.remove(key)
                 currentBytes = (currentBytes - entry.sizeBytes).coerceAtLeast(0L)
+                if (entry.mangaId > 0L) {
+                    affected.add(entry.mangaId)
+                }
                 evicted++
             }
+            affectedMangaIds = affected
 
             if (evicted > 0) {
                 scheduleManifestSaveLocked()
@@ -410,6 +431,10 @@ class TranslationCache(
             }
             evicted
         }
+        if (affectedMangaIds.isNotEmpty()) {
+            onCacheClearedOrEvicted(affectedMangaIds)
+        }
+        evictedCount
     }
 
     suspend fun totalSizeBytes(): Long = metaCache.totalSize() + renderedCache.totalSize()
@@ -428,10 +453,27 @@ class TranslationCache(
                 manifestEntries.clear()
                 persistManifestLocked()
             }
+            onCacheClearedOrEvicted(null)
             debugLogger?.info(STAGE) { "Cleared all translation cache entries=$removed" }
             removed
         } else {
-            evictNonProtectedExcept(keepMangaId = null, protectedIds = protectedIds)
+            val nonProtectedIds = preferencesOrManifestNonProtectedIds(protectedIds)
+            val evicted = evictNonProtectedExcept(keepMangaId = null, protectedIds = protectedIds)
+            if (nonProtectedIds.isNotEmpty()) {
+                onCacheClearedOrEvicted(nonProtectedIds)
+            }
+            evicted
+        }
+    }
+
+    private suspend fun preferencesOrManifestNonProtectedIds(protectedIds: Set<Long>): Set<Long> {
+        return manifestMutex.withLock {
+            ensureManifestLoadedLocked()
+            manifestEntries.values
+                .asSequence()
+                .map { it.mangaId }
+                .filter { it > 0L && it !in protectedIds }
+                .toSet()
         }
     }
 

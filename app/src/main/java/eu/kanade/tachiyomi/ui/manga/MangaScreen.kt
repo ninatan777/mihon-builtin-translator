@@ -119,6 +119,10 @@ fun MangaScreen(
         onChapterClicked = { openChapter(context, it) },
         onDownloadChapter = viewModel::runChapterDownloadActions.takeIf { !successState.source.isLocalOrStub() },
         downloadProgressProvider = viewModel::getDownloadProgress,
+        onPretranslateChapter = viewModel::runChapterPretranslateAction.takeIf {
+            successState.source !is StubSource
+        },
+        pretranslateStateProvider = viewModel::getChapterPretranslateState,
         onAddToLibraryClicked = {
             if (successState.manga.favorite) {
                 viewModel.showRemoveFromLibraryDialog()

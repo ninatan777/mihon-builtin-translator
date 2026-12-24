@@ -309,8 +309,18 @@ data object SettingsTranslationScreen : SearchableSettings {
                                 ),
                             )
                         },
-                        onFailure = {
-                            context.toast(MR.strings.pref_translation_comic_font_invalid_toast)
+                        onFailure = { err ->
+                            val detail = err.message?.takeIf { it.isNotBlank() }
+                            if (detail != null) {
+                                context.toast(
+                                    context.stringResource(
+                                        MR.strings.pref_translation_comic_font_import_failed_detail,
+                                        detail,
+                                    ),
+                                )
+                            } else {
+                                context.toast(MR.strings.pref_translation_comic_font_invalid_toast)
+                            }
                         },
                     )
                 }

@@ -66,6 +66,7 @@ class TranslationFontManagerTest {
             )
 
             val defaultRenderFp = preferences.renderFingerprint()
+            TranslationFontManager.MAX_FONT_FILE_BYTES shouldBe 160L * 1024L * 1024L
             manager.currentTypeface() shouldBe defaultTypeface
             manager.displayNameFor() shouldBe null
 

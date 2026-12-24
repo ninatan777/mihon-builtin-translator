@@ -14,12 +14,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -35,8 +38,9 @@ import tachiyomi.domain.source.service.SourceManager
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Coordinates background full-chapter pre-translation queues, automatically whitelisting target manga in
- * [TranslationPreferences] so pre-translated chapters are protected from LRU / auto-clean cache eviction.
+ * Coordinates background full-chapter pre-translation queues, per-chapter progress indicators, and
+ * persisted completion badges, automatically whitelisting target manga in [TranslationPreferences] so
+ * pre-translated chapters are protected from LRU / auto-clean cache eviction.
  */
 @SingleIn(AppScope::class)
 class ChapterPretranslateManager internal constructor(
@@ -44,6 +48,7 @@ class ChapterPretranslateManager internal constructor(
     private val chapterRunner: PretranslateChapterRunner,
     private val startWorker: () -> Unit,
     private val cancelWorker: () -> Unit,
+    parentScope: CoroutineScope? = null,
     private val debugLogger: TranslationDebugLogger? = null,
 ) {
 
@@ -78,6 +83,7 @@ class ChapterPretranslateManager internal constructor(
             ChapterPretranslateWorker.stop(context)
             context.cancelNotification(Notifications.ID_TRANSLATION_PROGRESS)
         },
+        parentScope = appScope,
         debugLogger = debugLogger,
     )
 
@@ -106,8 +112,10 @@ class ChapterPretranslateManager internal constructor(
     private val queueLock = Any()
     private val executionMutex = Mutex()
     private val pendingQueue = ArrayDeque<QueuedChapterTarget>()
+    private val inFlightChapterStates = LinkedHashMap<Long, ChapterPretranslateState>()
     private var activeTarget: QueuedChapterTarget? = null
     private var activeExecutionJob: Job? = null
+    private var activeChapterJob: Job? = null
 
     private var batchTotalChapters = 0
     private var batchCompletedChapters = 0
@@ -120,6 +128,26 @@ class ChapterPretranslateManager internal constructor(
 
     private val _progress = MutableStateFlow<PretranslateProgress?>(null)
     val progress: StateFlow<PretranslateProgress?> = _progress.asStateFlow()
+
+    private val _chapterStates = MutableStateFlow<Map<Long, ChapterPretranslateState>>(
+        computeMergedChapterStates(),
+    )
+    val chapterStates: StateFlow<Map<Long, ChapterPretranslateState>> = _chapterStates.asStateFlow()
+
+    init {
+        if (parentScope != null) {
+            val stateObserverScope = CoroutineScope(
+                SupervisorJob(parentScope.coroutineContext[Job]) + Dispatchers.Unconfined,
+            )
+            stateObserverScope.launch {
+                preferences.pretranslatedChapterEntries.changes().collect {
+                    synchronized(queueLock) {
+                        rebuildChapterStatesLocked()
+                    }
+                }
+            }
+        }
+    }
 
     @IgnorableReturnValue
     fun enqueue(mangaId: Long, chapterIds: List<Long>): Int {
@@ -146,6 +174,7 @@ class ChapterPretranslateManager internal constructor(
                 val target = QueuedChapterTarget(mangaId = mangaId, chapterId = chapterId)
                 if (target != activeTarget && target !in pendingQueue) {
                     pendingQueue.addLast(target)
+                    inFlightChapterStates[chapterId] = ChapterPretranslateState.Queued
                     addedCount++
                 }
             }
@@ -170,6 +199,7 @@ class ChapterPretranslateManager internal constructor(
                         isRunning = true,
                     )
                 }
+                rebuildChapterStatesLocked()
             }
         }
 
@@ -182,15 +212,59 @@ class ChapterPretranslateManager internal constructor(
         return addedCount
     }
 
+    fun cancelChapter(chapterId: Long) {
+        if (chapterId <= 0L) return
+        var cancelAllNeeded = false
+        var chapterJobToCancel: Job? = null
+
+        synchronized(queueLock) {
+            if (activeTarget?.chapterId == chapterId) {
+                if (pendingQueue.isEmpty()) {
+                    cancelAllNeeded = true
+                } else {
+                    inFlightChapterStates.remove(chapterId)
+                    chapterJobToCancel = activeChapterJob
+                    rebuildChapterStatesLocked()
+                }
+            } else {
+                val removed = pendingQueue.removeAll { it.chapterId == chapterId }
+                if (removed) {
+                    inFlightChapterStates.remove(chapterId)
+                    batchTotalChapters = (batchTotalChapters - 1).coerceAtLeast(batchCompletedChapters)
+                    if (pendingQueue.isEmpty() && activeTarget == null) {
+                        cancelAllNeeded = true
+                    } else {
+                        _progress.value = _progress.value?.copy(
+                            totalChapters = batchTotalChapters.coerceAtLeast(1),
+                        )
+                        rebuildChapterStatesLocked()
+                    }
+                }
+            }
+        }
+
+        if (cancelAllNeeded) {
+            cancel()
+        } else if (chapterJobToCancel != null) {
+            chapterJobToCancel?.cancel()
+            debugLogger?.info(STAGE) { "Cancelled active pre-translation for chapterId=$chapterId" }
+        }
+    }
+
     fun cancel() {
         val jobToCancel: Job?
+        val chapterJobToCancel: Job?
         synchronized(queueLock) {
             cancelRequested = true
             pendingQueue.clear()
+            inFlightChapterStates.clear()
             activeTarget = null
             jobToCancel = activeExecutionJob
+            chapterJobToCancel = activeChapterJob
             _progress.value = null
+            rebuildChapterStatesLocked()
         }
+        chapterJobToCancel?.cancel()
         jobToCancel?.cancel()
         cancelWorker()
         debugLogger?.info(STAGE) { "Cancelled background chapter pre-translation" }
@@ -212,7 +286,14 @@ class ChapterPretranslateManager internal constructor(
                             activeTarget = null
                             null
                         } else {
-                            pendingQueue.removeFirst().also { activeTarget = it }
+                            pendingQueue.removeFirst().also { target ->
+                                activeTarget = target
+                                inFlightChapterStates[target.chapterId] = ChapterPretranslateState.Running(
+                                    completedPages = 0,
+                                    totalPages = 0,
+                                )
+                                rebuildChapterStatesLocked()
+                            }
                         }
                     } ?: break
 
@@ -220,67 +301,103 @@ class ChapterPretranslateManager internal constructor(
                     preferences.setCacheProtected(next.mangaId, true)
 
                     var stopRemainingQueue = false
+                    var chapterCancelledIndividually = false
+                    var chapterTotalPages = 0
+                    var chapterNonFailedPages = 0
 
                     try {
-                        chapterRunner.runChapter(
-                            mangaId = next.mangaId,
-                            mangaTitle = mangaTitle,
-                            chapterId = next.chapterId,
-                            onChapterStarted = { chapterName, totalPages ->
-                                val snapshot = updateSnapshotLocked(
+                        coroutineScope {
+                            val stepJob = launch {
+                                chapterRunner.runChapter(
                                     mangaId = next.mangaId,
                                     mangaTitle = mangaTitle,
-                                    chapterName = chapterName,
-                                    currentPage = 0,
-                                    totalPages = totalPages,
+                                    chapterId = next.chapterId,
+                                    onChapterStarted = { chapterName, totalPages ->
+                                        chapterTotalPages = totalPages
+                                        val snapshot = synchronized(queueLock) {
+                                            inFlightChapterStates[next.chapterId] = ChapterPretranslateState.Running(
+                                                completedPages = 0,
+                                                totalPages = totalPages,
+                                            )
+                                            rebuildChapterStatesLocked()
+                                            buildSnapshotLocked(
+                                                mangaId = next.mangaId,
+                                                mangaTitle = mangaTitle,
+                                                chapterName = chapterName,
+                                                currentPage = 0,
+                                                totalPages = totalPages,
+                                            )?.also { _progress.value = it }
+                                        }
+                                        snapshot?.let(::emitProgressNonSuspending)
+                                    },
+                                    onPageProgress = { chapterName, pageNumber, totalPages, outcome ->
+                                        chapterTotalPages = totalPages
+                                        synchronized(queueLock) {
+                                            when (outcome) {
+                                                is DirectPageTranslationOutcome.Translated -> {
+                                                    chapterNonFailedPages++
+                                                    if (outcome.fromCache) {
+                                                        batchSkippedCachedPages++
+                                                    } else {
+                                                        batchTranslatedPages++
+                                                    }
+                                                }
+                                                is DirectPageTranslationOutcome.NoText -> {
+                                                    chapterNonFailedPages++
+                                                    if (outcome.fromCache) {
+                                                        batchSkippedCachedPages++
+                                                    }
+                                                }
+                                                is DirectPageTranslationOutcome.Failed -> {
+                                                    batchFailedPages++
+                                                    debugLogger?.warn(STAGE, pageNumber = pageNumber) {
+                                                        "Skipped failed page in '$chapterName': ${outcome.message}"
+                                                    }
+                                                }
+                                                is DirectPageTranslationOutcome.Unavailable -> {
+                                                    stopRemainingQueue = true
+                                                    debugLogger?.warn(STAGE) {
+                                                        "Stopping pre-translation: ${outcome.reason}"
+                                                    }
+                                                }
+                                                null -> Unit
+                                            }
+                                            inFlightChapterStates[next.chapterId] = ChapterPretranslateState.Running(
+                                                completedPages = pageNumber.coerceIn(0, totalPages.coerceAtLeast(0)),
+                                                totalPages = totalPages,
+                                            )
+                                            rebuildChapterStatesLocked()
+                                            buildSnapshotLocked(
+                                                mangaId = next.mangaId,
+                                                mangaTitle = mangaTitle,
+                                                chapterName = chapterName,
+                                                currentPage = pageNumber,
+                                                totalPages = totalPages,
+                                            )?.let { _progress.value = it }
+                                        }
+                                    },
                                 )
-                                snapshot?.let { emitProgressNonSuspending(it) }
-                            },
-                            onPageProgress = { chapterName, pageNumber, totalPages, outcome ->
-                                var snapshot: PretranslateProgress?
+                            }
+                            synchronized(queueLock) {
+                                activeChapterJob = stepJob
+                            }
+                            try {
+                                stepJob.join()
+                                if (stepJob.isCancelled) {
+                                    currentCoroutineContext().ensureActive()
+                                    chapterCancelledIndividually = true
+                                }
+                            } finally {
                                 synchronized(queueLock) {
-                                    when (outcome) {
-                                        is DirectPageTranslationOutcome.Translated -> {
-                                            if (outcome.fromCache) {
-                                                batchSkippedCachedPages++
-                                            } else {
-                                                batchTranslatedPages++
-                                            }
-                                        }
-                                        is DirectPageTranslationOutcome.NoText -> {
-                                            if (outcome.fromCache) {
-                                                batchSkippedCachedPages++
-                                            }
-                                        }
-                                        is DirectPageTranslationOutcome.Failed -> {
-                                            batchFailedPages++
-                                            debugLogger?.warn(STAGE, pageNumber = pageNumber) {
-                                                "Skipped failed page in '$chapterName': ${outcome.message}"
-                                            }
-                                        }
-                                        is DirectPageTranslationOutcome.Unavailable -> {
-                                            stopRemainingQueue = true
-                                            debugLogger?.warn(STAGE) {
-                                                "Stopping pre-translation: ${outcome.reason}"
-                                            }
-                                        }
-                                        null -> Unit
-                                    }
-                                    snapshot = buildSnapshotLocked(
-                                        mangaId = next.mangaId,
-                                        mangaTitle = mangaTitle,
-                                        chapterName = chapterName,
-                                        currentPage = pageNumber,
-                                        totalPages = totalPages,
-                                    )
-                                    if (snapshot != null) {
-                                        _progress.value = snapshot
+                                    if (activeChapterJob === stepJob) {
+                                        activeChapterJob = null
                                     }
                                 }
-                            },
-                        )
+                            }
+                        }
                     } catch (e: CancellationException) {
-                        throw e
+                        currentCoroutineContext().ensureActive()
+                        chapterCancelledIndividually = true
                     } catch (e: Exception) {
                         debugLogger?.error(STAGE) {
                             "Chapter pre-translation error (chapterId=${next.chapterId}): ${e.message}"
@@ -295,14 +412,27 @@ class ChapterPretranslateManager internal constructor(
                     if (stopRemainingQueue) {
                         synchronized(queueLock) {
                             pendingQueue.clear()
+                            inFlightChapterStates.clear()
                             activeTarget = null
+                            rebuildChapterStatesLocked()
                         }
                         break
                     }
 
+                    val markCompleted = !cancelRequested &&
+                        !chapterCancelledIndividually &&
+                        (chapterTotalPages == 0 || chapterNonFailedPages > 0)
+                    if (markCompleted) {
+                        preferences.markChapterPretranslated(next.mangaId, next.chapterId)
+                    }
+
                     val afterChapter = synchronized(queueLock) {
+                        inFlightChapterStates.remove(next.chapterId)
+                        rebuildChapterStatesLocked()
                         if (!cancelRequested) {
-                            batchCompletedChapters++
+                            if (!chapterCancelledIndividually) {
+                                batchCompletedChapters++
+                            }
                             buildSnapshotLocked(
                                 mangaId = next.mangaId,
                                 mangaTitle = mangaTitle,
@@ -325,7 +455,9 @@ class ChapterPretranslateManager internal constructor(
                     }
                     if (pendingQueue.isEmpty()) {
                         activeTarget = null
+                        inFlightChapterStates.clear()
                         _progress.value = null
+                        rebuildChapterStatesLocked()
                     }
                 }
             }
@@ -336,31 +468,42 @@ class ChapterPretranslateManager internal constructor(
         synchronized(queueLock) {
             if (pendingQueue.isEmpty() && activeExecutionJob == null) {
                 activeTarget = null
+                inFlightChapterStates.clear()
                 _progress.value = null
+                rebuildChapterStatesLocked()
             }
         }
     }
 
-    private fun emitProgressNonSuspending(snapshot: PretranslateProgress) {
-        _progress.value = snapshot
+    internal fun refreshPersistedStates() {
+        synchronized(queueLock) {
+            rebuildChapterStatesLocked()
+        }
     }
 
-    private fun updateSnapshotLocked(
-        mangaId: Long,
-        mangaTitle: String,
-        chapterName: String,
-        currentPage: Int,
-        totalPages: Int,
-    ): PretranslateProgress? {
-        return synchronized(queueLock) {
-            buildSnapshotLocked(
-                mangaId = mangaId,
-                mangaTitle = mangaTitle,
-                chapterName = chapterName,
-                currentPage = currentPage,
-                totalPages = totalPages,
-            )?.also { _progress.value = it }
+    private fun rebuildChapterStatesLocked() {
+        _chapterStates.value = computeMergedChapterStates()
+    }
+
+    private fun computeMergedChapterStates(): Map<Long, ChapterPretranslateState> {
+        val persistedCompleted = preferences.parsePretranslatedChapterIds()
+        if (persistedCompleted.isEmpty() && inFlightChapterStates.isEmpty()) {
+            return emptyMap()
         }
+        val merged = LinkedHashMap<Long, ChapterPretranslateState>(
+            persistedCompleted.size + inFlightChapterStates.size,
+        )
+        for (completedId in persistedCompleted) {
+            merged[completedId] = ChapterPretranslateState.Completed
+        }
+        for ((chapterId, activeState) in inFlightChapterStates) {
+            merged[chapterId] = activeState
+        }
+        return merged
+    }
+
+    private fun emitProgressNonSuspending(snapshot: PretranslateProgress) {
+        _progress.value = snapshot
     }
 
     private fun buildSnapshotLocked(

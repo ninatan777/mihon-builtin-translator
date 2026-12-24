@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import eu.kanade.tachiyomi.data.download.model.Download
 import me.saket.swipe.SwipeableActionsBox
+import mihon.feature.translation.data.pretranslate.ChapterPretranslateState
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.BookmarkAdd
 import mihon.icons.materialsymbols.rounded.BookmarkRemove
@@ -71,6 +72,10 @@ fun MangaChapterListItem(
     onDownloadClick: ((ChapterDownloadAction) -> Unit)?,
     onChapterSwipe: (LibraryPreferences.ChapterSwipeAction) -> Unit,
     modifier: Modifier = Modifier,
+    pretranslateIndicatorEnabled: Boolean = false,
+    showPretranslateIndicatorWhenIdle: Boolean = false,
+    pretranslateStateProvider: () -> ChapterPretranslateState = { ChapterPretranslateState.Idle },
+    onPretranslateClick: ((ChapterPretranslateAction) -> Unit)? = null,
 ) {
     val start = getSwipeAction(
         action = chapterSwipeStartAction,
@@ -200,9 +205,21 @@ fun MangaChapterListItem(
                 }
             }
 
+            ChapterPretranslateIndicator(
+                enabled = pretranslateIndicatorEnabled,
+                showWhenIdle = showPretranslateIndicatorWhenIdle,
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .padding(start = 2.dp),
+                stateProvider = pretranslateStateProvider,
+                onClick = { onPretranslateClick?.invoke(it) },
+            )
+
             ChapterDownloadIndicator(
                 enabled = downloadIndicatorEnabled,
-                modifier = Modifier.padding(start = 4.dp),
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .padding(start = 4.dp),
                 downloadStateProvider = downloadStateProvider,
                 downloadProgressProvider = downloadProgressProvider,
                 onClick = { onDownloadClick?.invoke(it) },

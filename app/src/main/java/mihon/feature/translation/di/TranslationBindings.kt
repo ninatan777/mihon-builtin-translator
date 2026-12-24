@@ -96,6 +96,13 @@ object TranslationBindings {
             scope = scope,
             debugLogger = debugLogger,
             protectedIdsProvider = preferences::protectedMangaIdSet,
+            onCacheClearedOrEvicted = { evictedIds ->
+                if (evictedIds == null) {
+                    preferences.clearAllPretranslatedChapters()
+                } else {
+                    preferences.clearPretranslatedChaptersForMangas(evictedIds)
+                }
+            },
         )
     }
 

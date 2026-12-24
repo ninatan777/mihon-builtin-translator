@@ -143,6 +143,11 @@ class TranslationPreferences(
         emptySet(),
     )
 
+    val pretranslatedChapterEntries: Preference<Set<String>> = preferenceStore.getStringSet(
+        "translation_pretranslated_chapters",
+        emptySet(),
+    )
+
     private val statsPagesTranslated: Preference<Long> = preferenceStore.getLong(
         "translation_stats_pages",
         0L,
@@ -265,6 +270,67 @@ class TranslationPreferences(
         return cacheProtectedMangaIds.get()
             .mapNotNull { it.toLongOrNull() }
             .filterTo(LinkedHashSet()) { it > 0L }
+    }
+
+    @Synchronized
+    fun markChapterPretranslated(mangaId: Long, chapterId: Long) {
+        if (mangaId <= 0L || chapterId <= 0L) return
+        val entry = "$mangaId:$chapterId"
+        val current = pretranslatedChapterEntries.get()
+        if (entry !in current) {
+            pretranslatedChapterEntries.set(current + entry)
+        }
+    }
+
+    @Synchronized
+    fun unmarkChapterPretranslated(mangaId: Long, chapterId: Long) {
+        if (mangaId <= 0L || chapterId <= 0L) return
+        val entry = "$mangaId:$chapterId"
+        val current = pretranslatedChapterEntries.get()
+        if (entry in current) {
+            pretranslatedChapterEntries.set(current - entry)
+        }
+    }
+
+    @Synchronized
+    fun clearPretranslatedChaptersForManga(mangaId: Long) {
+        if (mangaId <= 0L) return
+        clearPretranslatedChaptersForMangas(setOf(mangaId))
+    }
+
+    @Synchronized
+    fun clearPretranslatedChaptersForMangas(mangaIds: Set<Long>) {
+        if (mangaIds.isEmpty()) return
+        val current = pretranslatedChapterEntries.get()
+        if (current.isEmpty()) return
+        val filtered = current.filterNotTo(LinkedHashSet()) { raw ->
+            val parsedMangaId = raw.substringBefore(':', "").toLongOrNull()
+            parsedMangaId != null && parsedMangaId in mangaIds
+        }
+        if (filtered.size != current.size) {
+            pretranslatedChapterEntries.set(filtered)
+        }
+    }
+
+    @Synchronized
+    fun clearAllPretranslatedChapters() {
+        if (pretranslatedChapterEntries.get().isNotEmpty()) {
+            pretranslatedChapterEntries.set(emptySet())
+        }
+    }
+
+    fun parsePretranslatedChapterIds(entries: Set<String> = pretranslatedChapterEntries.get()): Set<Long> {
+        if (entries.isEmpty()) return emptySet()
+        val result = LinkedHashSet<Long>(entries.size)
+        for (raw in entries) {
+            val colonIndex = raw.indexOf(':')
+            if (colonIndex <= 0 || colonIndex >= raw.lastIndex) continue
+            val chapterId = raw.substring(colonIndex + 1).toLongOrNull() ?: continue
+            if (chapterId > 0L) {
+                result.add(chapterId)
+            }
+        }
+        return result
     }
 
     fun mangaGlossaryPreference(mangaId: Long): Preference<String> {

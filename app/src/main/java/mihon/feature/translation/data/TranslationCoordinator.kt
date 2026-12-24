@@ -70,6 +70,8 @@ class TranslationCoordinator(
     @Volatile
     private var activeMangaId: Long? = null
 
+    private var activeChapterSnapshot: ActiveChapterSnapshot? = null
+
     private val queueMutex = Mutex()
     private val pendingQueue = LinkedHashMap<PageKey, QueuedRequest>()
     private var activeKey: PageKey? = null
@@ -109,6 +111,21 @@ class TranslationCoordinator(
         val priority: Int,
         val bypassCache: Boolean,
         val forceLocal: Boolean,
+        val isExtendedLookahead: Boolean = false,
+    )
+
+    private data class ActiveChapterSnapshot(
+        val sessionToken: Long,
+        val chapterPages: List<ReaderPage>,
+        val currentIndex: Int,
+        val mangaId: Long?,
+        val mangaTitle: String?,
+    )
+
+    private data class LookaheadPlan(
+        val targetRequests: List<QueuedRequest>,
+        val windowKeys: Set<PageKey>,
+        val baseEndIndex: Int,
     )
 
     @IgnorableReturnValue
@@ -120,6 +137,7 @@ class TranslationCoordinator(
             newToken = nextSessionToken++
             activeSessionToken = newToken
             activeMangaId = mangaId
+            activeChapterSnapshot = null
             chapterDialogueHistory.clear()
         }
         debugLogger?.info(STAGE) {
@@ -155,6 +173,7 @@ class TranslationCoordinator(
                 newTokenAfterEnd = nextSessionToken++
                 activeSessionToken = newTokenAfterEnd
                 activeMangaId = null
+                activeChapterSnapshot = null
                 chapterDialogueHistory.clear()
             } else {
                 newTokenAfterEnd = activeSessionToken
@@ -188,6 +207,7 @@ class TranslationCoordinator(
     fun cancelActiveWorkForSession(sessionToken: Long) {
         val isCurrent = synchronized(sessionLock) {
             if (sessionToken > 0L && sessionToken == activeSessionToken) {
+                activeChapterSnapshot = null
                 chapterDialogueHistory.clear()
                 true
             } else {
@@ -219,78 +239,38 @@ class TranslationCoordinator(
     ) {
         if (chapterPages.isEmpty() || currentIndex !in chapterPages.indices) return
         val sessionToken = ensureSessionForManga(mangaId)
-        val preloadCount = preferences.preloadPages.get().coerceIn(
-            TranslationPreferences.MIN_PRELOAD_PAGES,
-            TranslationPreferences.MAX_PRELOAD_PAGES,
+        val snapshot = ActiveChapterSnapshot(
+            sessionToken = sessionToken,
+            chapterPages = chapterPages,
+            currentIndex = currentIndex,
+            mangaId = mangaId,
+            mangaTitle = mangaTitle,
         )
-        val endIndex = min(chapterPages.lastIndex, currentIndex + preloadCount)
-        val targetRequests = ArrayList<QueuedRequest>(endIndex - currentIndex + 1)
-
-        for (idx in currentIndex..endIndex) {
-            val targetPage = chapterPages[idx].translationTarget
-            val key = pageKeyOf(targetPage, mangaId)
-            targetRequests.add(
-                QueuedRequest(
-                    key = key,
-                    page = targetPage,
-                    mangaId = mangaId,
-                    mangaTitle = mangaTitle,
-                    sessionToken = sessionToken,
-                    priority = idx - currentIndex,
-                    bypassCache = false,
-                    forceLocal = false,
-                ),
-            )
+        synchronized(sessionLock) {
+            if (activeSessionToken == sessionToken) {
+                activeChapterSnapshot = snapshot
+            }
         }
 
-        val windowKeys = targetRequests.mapTo(HashSet()) { it.key }
+        val initialPlan = buildDynamicLookaheadPlan(snapshot)
         debugLogger?.debug(STAGE, pageNumber = currentIndex + 1) {
-            "Schedule window pages=${currentIndex + 1}..${endIndex + 1} " +
+            "Schedule window base=${currentIndex + 1}..${initialPlan.baseEndIndex + 1} " +
+                "queued=${initialPlan.targetRequests.size} " +
                 "mangaId=${mangaId ?: UNKNOWN_MANGA_ID} token=$sessionToken"
         }
         coordinatorScope.launch {
             queueMutex.withLock {
                 if (!isSessionActive(sessionToken)) return@withLock
-
-                val staleKeys = pendingQueue.entries
-                    .filter { (k, req) -> k !in windowKeys || req.sessionToken != sessionToken }
-                    .map { it.key }
-                for (staleKey in staleKeys) {
-                    val removed = pendingQueue.remove(staleKey)
-                    resetIfInFlight(removed?.page)
-                }
-
-                if (activeKey != null && (activeKey !in windowKeys || activeRequestToken != sessionToken)) {
-                    activeJob?.cancel()
-                }
-
-                for (request in targetRequests) {
-                    if (
-                        activeKey == request.key &&
-                        activeRequestToken == sessionToken &&
-                        activeJob?.isActive == true
-                    ) {
-                        continue
-                    }
-                    val currentStatus = request.page.translationStateFlow.value
-                    if (
-                        !request.bypassCache &&
-                        (
-                            currentStatus is TranslationStatus.Ready ||
-                                currentStatus is TranslationStatus.NoText
-                            ) &&
-                        isCurrentRenderStillFresh(request.page)
-                    ) {
-                        continue
-                    }
-                    pendingQueue[request.key] = request
-                    if (
-                        currentStatus is TranslationStatus.Idle ||
-                        currentStatus is TranslationStatus.Unavailable
-                    ) {
-                        request.page.translationStateFlow.value = TranslationStatus.Queued
-                    }
-                }
+                val latestSnapshot = synchronized(sessionLock) {
+                    activeChapterSnapshot?.takeIf { it.sessionToken == sessionToken }
+                } ?: snapshot
+                val plan = buildDynamicLookaheadPlan(latestSnapshot)
+                applyLookaheadPlanLocked(
+                    sessionToken = sessionToken,
+                    plan = plan,
+                    forceReenqueueFreshPages = false,
+                    cancelActiveOutsideWindow = true,
+                )
                 ensureWorkerLocked()
             }
         }
@@ -339,28 +319,28 @@ class TranslationCoordinator(
     ) {
         if (chapterPages.isEmpty() || currentIndex !in chapterPages.indices) return
         val sessionToken = ensureSessionForManga(mangaId)
-        val preloadCount = preferences.preloadPages.get().coerceIn(
-            TranslationPreferences.MIN_PRELOAD_PAGES,
-            TranslationPreferences.MAX_PRELOAD_PAGES,
+        val snapshot = ActiveChapterSnapshot(
+            sessionToken = sessionToken,
+            chapterPages = chapterPages,
+            currentIndex = currentIndex,
+            mangaId = mangaId,
+            mangaTitle = mangaTitle,
         )
-        val endIndex = min(chapterPages.lastIndex, currentIndex + preloadCount)
+        synchronized(sessionLock) {
+            if (activeSessionToken == sessionToken) {
+                activeChapterSnapshot = snapshot
+            }
+        }
         coordinatorScope.launch {
             queueMutex.withLock {
                 if (!isSessionActive(sessionToken)) return@withLock
-                for (idx in currentIndex..endIndex) {
-                    val target = chapterPages[idx].translationTarget
-                    val key = pageKeyOf(target, mangaId)
-                    pendingQueue[key] = QueuedRequest(
-                        key = key,
-                        page = target,
-                        mangaId = mangaId,
-                        mangaTitle = mangaTitle,
-                        sessionToken = sessionToken,
-                        priority = idx - currentIndex,
-                        bypassCache = false,
-                        forceLocal = false,
-                    )
-                }
+                val plan = buildDynamicLookaheadPlan(snapshot)
+                applyLookaheadPlanLocked(
+                    sessionToken = sessionToken,
+                    plan = plan,
+                    forceReenqueueFreshPages = true,
+                    cancelActiveOutsideWindow = false,
+                )
                 ensureWorkerLocked()
             }
         }
@@ -381,6 +361,7 @@ class TranslationCoordinator(
         val bumpedToken = synchronized(sessionLock) {
             val token = nextSessionToken++
             activeSessionToken = token
+            activeChapterSnapshot = null
             chapterDialogueHistory.clear()
             token
         }
@@ -578,6 +559,7 @@ class TranslationCoordinator(
                 resolvedToken = nextSessionToken++
                 activeSessionToken = resolvedToken
                 activeMangaId = mangaId
+                activeChapterSnapshot = null
                 chapterDialogueHistory.clear()
             } else {
                 if (activeSessionToken == 0L) {
@@ -630,6 +612,192 @@ class TranslationCoordinator(
                 activeKey = null
                 activeRequestToken = 0L
             }
+        }
+    }
+
+    private fun buildDynamicLookaheadPlan(snapshot: ActiveChapterSnapshot): LookaheadPlan {
+        val chapterPages = snapshot.chapterPages
+        val currentIndex = snapshot.currentIndex
+        val preloadCount = preferences.preloadPages.get().coerceIn(
+            TranslationPreferences.MIN_PRELOAD_PAGES,
+            TranslationPreferences.MAX_PRELOAD_PAGES,
+        )
+        val baseEndIndex = min(chapterPages.lastIndex, currentIndex + preloadCount)
+        val targetRequests = ArrayList<QueuedRequest>(preloadCount + 1)
+        val windowKeys = HashSet<PageKey>(preloadCount + MAX_NOTEXT_PRELOAD_EXTENSION + 1)
+
+        val currentTargetPage = chapterPages[currentIndex].translationTarget
+        val currentKey = pageKeyOf(currentTargetPage, snapshot.mangaId)
+        windowKeys.add(currentKey)
+        targetRequests.add(
+            QueuedRequest(
+                key = currentKey,
+                page = currentTargetPage,
+                mangaId = snapshot.mangaId,
+                mangaTitle = snapshot.mangaTitle,
+                sessionToken = snapshot.sessionToken,
+                priority = 0,
+                bypassCache = false,
+                forceLocal = false,
+                isExtendedLookahead = false,
+            ),
+        )
+
+        var nonNoTextLookaheadCount = 0
+        for (idx in (currentIndex + 1)..baseEndIndex) {
+            val targetPage = chapterPages[idx].translationTarget
+            val key = pageKeyOf(targetPage, snapshot.mangaId)
+            windowKeys.add(key)
+            targetRequests.add(
+                QueuedRequest(
+                    key = key,
+                    page = targetPage,
+                    mangaId = snapshot.mangaId,
+                    mangaTitle = snapshot.mangaTitle,
+                    sessionToken = snapshot.sessionToken,
+                    priority = idx - currentIndex,
+                    bypassCache = false,
+                    forceLocal = false,
+                    isExtendedLookahead = false,
+                ),
+            )
+            if (targetPage.translationStateFlow.value !is TranslationStatus.NoText) {
+                nonNoTextLookaheadCount++
+            }
+        }
+
+        if (preloadCount > 0 && nonNoTextLookaheadCount < preloadCount) {
+            val maxExtendedIndex = min(
+                chapterPages.lastIndex,
+                currentIndex + preloadCount + MAX_NOTEXT_PRELOAD_EXTENSION,
+            )
+            for (idx in (baseEndIndex + 1)..maxExtendedIndex) {
+                if (nonNoTextLookaheadCount >= preloadCount) break
+                val targetPage = chapterPages[idx].translationTarget
+                val key = pageKeyOf(targetPage, snapshot.mangaId)
+                if (targetPage.translationStateFlow.value is TranslationStatus.NoText) {
+                    windowKeys.add(key)
+                    continue
+                }
+                val isImageAlreadyLoaded = targetPage.status == Page.State.Ready && targetPage.stream != null
+                if (!isImageAlreadyLoaded) {
+                    continue
+                }
+                windowKeys.add(key)
+                targetRequests.add(
+                    QueuedRequest(
+                        key = key,
+                        page = targetPage,
+                        mangaId = snapshot.mangaId,
+                        mangaTitle = snapshot.mangaTitle,
+                        sessionToken = snapshot.sessionToken,
+                        priority = idx - currentIndex,
+                        bypassCache = false,
+                        forceLocal = false,
+                        isExtendedLookahead = true,
+                    ),
+                )
+                nonNoTextLookaheadCount++
+            }
+        }
+
+        return LookaheadPlan(
+            targetRequests = targetRequests,
+            windowKeys = windowKeys,
+            baseEndIndex = baseEndIndex,
+        )
+    }
+
+    private fun applyLookaheadPlanLocked(
+        sessionToken: Long,
+        plan: LookaheadPlan,
+        forceReenqueueFreshPages: Boolean,
+        cancelActiveOutsideWindow: Boolean,
+    ) {
+        val staleKeys = pendingQueue.entries
+            .filter { (k, req) -> k !in plan.windowKeys || req.sessionToken != sessionToken }
+            .map { it.key }
+        for (staleKey in staleKeys) {
+            val removed = pendingQueue.remove(staleKey)
+            resetIfInFlight(removed?.page)
+        }
+
+        if (
+            cancelActiveOutsideWindow &&
+            activeKey != null &&
+            (activeKey !in plan.windowKeys || activeRequestToken != sessionToken)
+        ) {
+            activeJob?.cancel()
+        }
+
+        for (request in plan.targetRequests) {
+            if (
+                activeKey == request.key &&
+                activeRequestToken == sessionToken &&
+                activeJob?.isActive == true
+            ) {
+                continue
+            }
+            val currentStatus = request.page.translationStateFlow.value
+            if (
+                !forceReenqueueFreshPages &&
+                !request.bypassCache &&
+                (
+                    currentStatus is TranslationStatus.Ready ||
+                        currentStatus is TranslationStatus.NoText
+                    ) &&
+                isCurrentRenderStillFresh(request.page)
+            ) {
+                continue
+            }
+            val wasAlreadyPending = request.key in pendingQueue
+            pendingQueue[request.key] = request
+            if (
+                currentStatus is TranslationStatus.Idle ||
+                currentStatus is TranslationStatus.Unavailable
+            ) {
+                request.page.translationStateFlow.value = TranslationStatus.Queued
+            }
+            if (request.isExtendedLookahead && !wasAlreadyPending) {
+                debugLogger?.info(STAGE, pageNumber = request.page.number) {
+                    "Extended preload past NoText -> queued P${request.page.number}"
+                }
+            }
+        }
+    }
+
+    private suspend fun markPageNoTextAndExtendPreload(
+        page: ReaderPage,
+        sessionToken: Long,
+        bumpRevision: Boolean = false,
+    ) {
+        if (!isSessionActive(sessionToken)) {
+            resetIfInFlight(page)
+            return
+        }
+        page.translatedStream = null
+        page.translationStateFlow.value = TranslationStatus.NoText
+        if (bumpRevision) {
+            page.bumpTranslationRevision()
+        }
+
+        val snapshot = synchronized(sessionLock) {
+            activeChapterSnapshot?.takeIf { it.sessionToken == sessionToken }
+        } ?: return
+
+        queueMutex.withLock {
+            if (!isSessionActive(sessionToken)) return@withLock
+            val latestSnapshot = synchronized(sessionLock) {
+                activeChapterSnapshot?.takeIf { it.sessionToken == sessionToken }
+            } ?: snapshot
+            val plan = buildDynamicLookaheadPlan(latestSnapshot)
+            applyLookaheadPlanLocked(
+                sessionToken = sessionToken,
+                plan = plan,
+                forceReenqueueFreshPages = false,
+                cancelActiveOutsideWindow = false,
+            )
+            ensureWorkerLocked()
         }
     }
 
@@ -783,9 +951,11 @@ class TranslationCoordinator(
                     debugLogger?.info(STAGE, pageNumber = page.number) {
                         "Meta cache hit with 0 renderable blocks -> NoText"
                     }
-                    page.translatedStream = null
-                    page.translationStateFlow.value = TranslationStatus.NoText
-                    page.bumpTranslationRevision()
+                    markPageNoTextAndExtendPreload(
+                        page = page,
+                        sessionToken = request.sessionToken,
+                        bumpRevision = true,
+                    )
                     return@withContext
                 }
 
@@ -849,19 +1019,8 @@ class TranslationCoordinator(
             }
             if (detectedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) { "Detector returned 0 blocks -> NoText" }
-                cache.putMeta(
-                    imageHash = imageHash,
-                    configFingerprint = configFingerprint,
-                    meta = PageTranslationMeta(
-                        imageHash = imageHash,
-                        blocks = emptyList(),
-                        engineUsed = "none",
-                        translatedAtEpochMs = clock(),
-                    ),
-                    mangaId = request.mangaId,
-                )
-                page.translatedStream = null
-                page.translationStateFlow.value = TranslationStatus.NoText
+                cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
+                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
                 return@withContext
             }
 
@@ -880,19 +1039,8 @@ class TranslationCoordinator(
             }
             if (rawRecognizedBlocks.isEmpty()) {
                 debugLogger?.info(STAGE, pageNumber = page.number) { "OCR returned 0 non-blank blocks -> NoText" }
-                cache.putMeta(
-                    imageHash = imageHash,
-                    configFingerprint = configFingerprint,
-                    meta = PageTranslationMeta(
-                        imageHash = imageHash,
-                        blocks = emptyList(),
-                        engineUsed = "none",
-                        translatedAtEpochMs = clock(),
-                    ),
-                    mangaId = request.mangaId,
-                )
-                page.translatedStream = null
-                page.translationStateFlow.value = TranslationStatus.NoText
+                cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
+                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
                 return@withContext
             }
 
@@ -908,8 +1056,7 @@ class TranslationCoordinator(
                     "0 translatable blocks remain after post-OCR filters (sfxMode=$sfxMode) -> NoText"
                 }
                 cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
-                page.translatedStream = null
-                page.translationStateFlow.value = TranslationStatus.NoText
+                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
                 return@withContext
             }
 
@@ -1283,6 +1430,7 @@ class TranslationCoordinator(
     companion object {
         private const val STAGE = "COORD"
         const val OCR_MODELS_PENDING_REASON = "OCR models pending (M2)"
+        const val MAX_NOTEXT_PRELOAD_EXTENSION = 4
         private const val LOCAL_ENGINE_LABEL = "Sakura-1.5B (Local)"
         private const val MAX_CONTEXT_LINES_PER_PAGE = 6
         private const val UNKNOWN_MANGA_ID = -1L
