@@ -23,7 +23,9 @@ import mihon.icons.materialsymbols.rounded.EditNote
 import mihon.icons.materialsymbols.rounded.Photo
 import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.Save
+import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.rounded.Share
+import mihon.icons.materialsymbols.rounded.Verified
 import mihon.icons.materialsymbols.roundedfilled.Visibility
 import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 import tachiyomi.i18n.MR
@@ -43,6 +45,8 @@ fun ReaderPageActionsDialog(
     onToggleShowOriginal: () -> Unit = {},
     onRetranslate: () -> Unit = {},
     onEditMangaGlossary: () -> Unit = {},
+    isCacheProtected: Boolean = false,
+    onToggleCacheProtection: () -> Unit = {},
 ) {
     var showSetCoverDialog by remember { mutableStateOf(false) }
 
@@ -126,6 +130,25 @@ fun ReaderPageActionsDialog(
                         title = stringResource(MR.strings.pref_translation_manga_glossary),
                         icon = MaterialSymbols.Rounded.EditNote,
                         onClick = onEditMangaGlossary,
+                    )
+                    ActionButton(
+                        modifier = Modifier.weight(1f),
+                        title = stringResource(
+                            if (isCacheProtected) {
+                                MR.strings.action_unprotect_translation_cache
+                            } else {
+                                MR.strings.action_protect_translation_cache
+                            },
+                        ),
+                        icon = if (isCacheProtected) {
+                            MaterialSymbols.Rounded.Verified
+                        } else {
+                            MaterialSymbols.Rounded.Security
+                        },
+                        onClick = {
+                            onToggleCacheProtection()
+                            onDismissRequest()
+                        },
                     )
                 }
             }

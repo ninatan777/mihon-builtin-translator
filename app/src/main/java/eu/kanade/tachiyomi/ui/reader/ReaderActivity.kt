@@ -467,6 +467,17 @@ class ReaderActivity : BaseActivity() {
                         onToggleShowOriginal = { viewModel.toggleShowOriginal(dialog.page) },
                         onRetranslate = { viewModel.retranslatePage(dialog.page) },
                         onEditMangaGlossary = viewModel::openMangaGlossaryDialog,
+                        isCacheProtected = state.isMangaCacheProtected,
+                        onToggleCacheProtection = {
+                            val protected = viewModel.toggleMangaCacheProtection()
+                            toast(
+                                if (protected) {
+                                    MR.strings.translation_cache_protected_toast
+                                } else {
+                                    MR.strings.translation_cache_unprotected_toast
+                                },
+                            )
+                        },
                     )
                 }
                 is ReaderViewModel.Dialog.MangaGlossary -> {

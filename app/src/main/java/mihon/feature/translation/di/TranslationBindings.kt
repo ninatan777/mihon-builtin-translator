@@ -76,6 +76,7 @@ object TranslationBindings {
     fun providesTranslationCache(
         context: Context,
         json: Json,
+        preferences: TranslationPreferences,
         @AppCoroutineScope scope: CoroutineScope,
         debugLogger: TranslationDebugLogger,
     ): TranslationCache {
@@ -84,6 +85,7 @@ object TranslationBindings {
             json = json,
             scope = scope,
             debugLogger = debugLogger,
+            protectedIdsProvider = preferences::protectedMangaIdSet,
         )
     }
 

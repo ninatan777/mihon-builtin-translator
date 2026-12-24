@@ -7,7 +7,9 @@ import eu.kanade.tachiyomi.BuildConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import mihon.feature.translation.domain.model.SfxTranslationMode
+import mihon.feature.translation.domain.model.TranslationCacheAutoCleanPolicy
 import mihon.feature.translation.domain.model.TranslationContext
 import mihon.feature.translation.domain.model.TranslationEngineMode
 import mihon.feature.translation.domain.model.TranslationStats
@@ -110,6 +112,21 @@ class TranslationPreferences(
         DEFAULT_MODEL_MIRROR_URL,
     )
 
+    val cacheMaxSizeMb: Preference<Int> = preferenceStore.getInt(
+        "translation_cache_max_size_mb",
+        DEFAULT_CACHE_MAX_SIZE_MB,
+    )
+
+    val cacheAutoCleanPolicy: Preference<TranslationCacheAutoCleanPolicy> = preferenceStore.getEnum(
+        "translation_cache_auto_clean_policy",
+        TranslationCacheAutoCleanPolicy.SIZE_LIMIT_ONLY,
+    )
+
+    val cacheProtectedMangaIds: Preference<Set<String>> = preferenceStore.getStringSet(
+        "translation_cache_protected_manga_ids",
+        emptySet(),
+    )
+
     private val statsPagesTranslated: Preference<Long> = preferenceStore.getLong(
         "translation_stats_pages",
         0L,
@@ -200,6 +217,38 @@ class TranslationPreferences(
             disabledMangaIds.set(disabledMangaIds.get() + key)
             enabledMangaIds.set(enabledMangaIds.get() - key)
         }
+    }
+
+    fun isCacheProtected(mangaId: Long): Boolean {
+        if (mangaId <= 0L) return false
+        return mangaId.toString() in cacheProtectedMangaIds.get()
+    }
+
+    fun isCacheProtectedFlow(mangaId: Long): Flow<Boolean> {
+        return cacheProtectedMangaIds.changes()
+            .map { ids -> mangaId > 0L && mangaId.toString() in ids }
+            .distinctUntilChanged()
+    }
+
+    fun setCacheProtected(mangaId: Long, protected: Boolean) {
+        if (mangaId <= 0L) return
+        val key = mangaId.toString()
+        val current = cacheProtectedMangaIds.get()
+        cacheProtectedMangaIds.set(
+            if (protected) current + key else current - key,
+        )
+    }
+
+    fun toggleCacheProtected(mangaId: Long): Boolean {
+        val next = !isCacheProtected(mangaId)
+        setCacheProtected(mangaId, next)
+        return next
+    }
+
+    fun protectedMangaIdSet(): Set<Long> {
+        return cacheProtectedMangaIds.get()
+            .mapNotNull { it.toLongOrNull() }
+            .filterTo(LinkedHashSet()) { it > 0L }
     }
 
     fun mangaGlossaryPreference(mangaId: Long): Preference<String> {
@@ -379,7 +428,9 @@ class TranslationPreferences(
         const val MAX_FONT_SCALE = 1.5f
         const val DEFAULT_MODEL_MIRROR_URL = "https://hf-mirror.com"
         const val OFFICIAL_HF_BASE_URL = "https://huggingface.co"
+        const val DEFAULT_CACHE_MAX_SIZE_MB = 500
+        val CACHE_SIZE_PRESETS_MB: List<Int> = listOf(0, 100, 250, 500, 1024, 2048)
         const val CONFIG_CACHE_VERSION = "v3"
-        const val RENDER_CACHE_VERSION = "v3"
+        const val RENDER_CACHE_VERSION = "v4"
     }
 }

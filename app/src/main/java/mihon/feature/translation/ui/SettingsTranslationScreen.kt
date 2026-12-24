@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -81,6 +82,7 @@ import mihon.feature.translation.data.model.TranslationModelId
 import mihon.feature.translation.data.model.TranslationModelManager
 import mihon.feature.translation.data.translator.OpenAiCompatibleTranslator
 import mihon.feature.translation.domain.model.SfxTranslationMode
+import mihon.feature.translation.domain.model.TranslationCacheAutoCleanPolicy
 import mihon.feature.translation.domain.model.TranslationEngineMode
 import mihon.feature.translation.domain.model.TranslationStats
 import mihon.feature.translation.domain.model.TranslationStyle
@@ -90,6 +92,8 @@ import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.manga.interactor.GetLibraryManga
+import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.BaseSliderItem
 import tachiyomi.presentation.core.i18n.stringResource
@@ -113,6 +117,8 @@ data object SettingsTranslationScreen : SearchableSettings {
         val modelManager = remember { graph.translationModelManager }
         val cloudTranslator = remember { graph.openAiCompatibleTranslator }
         val debugLogger = remember { graph.translationDebugLogger }
+        val getLibraryManga = remember { graph.getLibraryManga }
+        val getManga = remember { graph.getManga }
 
         return buildList {
             add(
@@ -183,7 +189,15 @@ data object SettingsTranslationScreen : SearchableSettings {
             )
             add(getFontScalePreference(translationPreferences))
             add(getCloudApiGroup(translationPreferences, cloudTranslator))
-            add(getStorageAndModelsGroup(translationPreferences, translationCache, modelManager))
+            add(
+                getStorageAndModelsGroup(
+                    translationPreferences = translationPreferences,
+                    translationCache = translationCache,
+                    modelManager = modelManager,
+                    getLibraryManga = getLibraryManga,
+                    getManga = getManga,
+                ),
+            )
             if (BuildConfig.DEBUG) {
                 add(getDebugLogGroup(translationPreferences, debugLogger))
             }
@@ -354,6 +368,8 @@ data object SettingsTranslationScreen : SearchableSettings {
         translationPreferences: TranslationPreferences,
         translationCache: TranslationCache,
         modelManager: TranslationModelManager,
+        getLibraryManga: GetLibraryManga,
+        getManga: GetManga,
     ): Preference.PreferenceGroup {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
@@ -365,6 +381,54 @@ data object SettingsTranslationScreen : SearchableSettings {
         var cacheRefreshCounter by remember { mutableIntStateOf(0) }
         val cacheReadableSize by produceState("", cacheRefreshCounter) {
             value = translationCache.readableSize()
+        }
+
+        val protectedIdsRaw by translationPreferences.cacheProtectedMangaIds.collectAsState()
+        val protectedCount = remember(protectedIdsRaw) {
+            protectedIdsRaw.count { (it.toLongOrNull() ?: 0L) > 0L }
+        }
+
+        var showWhitelistDialog by remember { mutableStateOf(false) }
+        var showClearCacheDialog by remember { mutableStateOf(false) }
+
+        if (showWhitelistDialog) {
+            CacheWhitelistDialog(
+                translationPreferences = translationPreferences,
+                translationCache = translationCache,
+                getLibraryManga = getLibraryManga,
+                getManga = getManga,
+                refreshKey = cacheRefreshCounter,
+                onDismissRequest = { showWhitelistDialog = false },
+            )
+        }
+
+        if (showClearCacheDialog) {
+            ClearTranslationCacheDialog(
+                protectedCount = protectedCount,
+                onConfirm = { includeProtected ->
+                    showClearCacheDialog = false
+                    scope.launch {
+                        try {
+                            val deletedCount = translationCache.clear(
+                                includeProtected = includeProtected,
+                                protectedIds = translationPreferences.protectedMangaIdSet(),
+                            )
+                            context.toast(
+                                context.stringResource(
+                                    MR.strings.pref_translation_cache_cleared,
+                                    deletedCount,
+                                ),
+                            )
+                            cacheRefreshCounter++
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            logcat(LogPriority.ERROR, e)
+                            context.toast(MR.strings.cache_delete_error)
+                        }
+                    }
+                },
+                onDismissRequest = { showClearCacheDialog = false },
+            )
         }
 
         val mirrorBaseUrl by translationPreferences.modelMirrorBaseUrl.collectAsState()
@@ -391,6 +455,30 @@ data object SettingsTranslationScreen : SearchableSettings {
                 stringResource(MR.strings.pref_translation_model_mirror_custom_summary, normalizedMirror)
         }
 
+        val whitelistSubtitle = if (protectedCount == 0) {
+            stringResource(MR.strings.pref_translation_cache_whitelist_empty)
+        } else {
+            stringResource(MR.strings.pref_translation_cache_whitelist_count, protectedCount)
+        }
+
+        val maxSizeEntries = mapOf(
+            0 to stringResource(MR.strings.pref_translation_cache_max_unlimited),
+            100 to stringResource(MR.strings.pref_translation_cache_max_mb_value, 100),
+            250 to stringResource(MR.strings.pref_translation_cache_max_mb_value, 250),
+            500 to stringResource(MR.strings.pref_translation_cache_max_mb_value, 500),
+            1024 to stringResource(MR.strings.pref_translation_cache_max_gb_value, 1),
+            2048 to stringResource(MR.strings.pref_translation_cache_max_gb_value, 2),
+        )
+
+        val autoCleanEntries = mapOf(
+            TranslationCacheAutoCleanPolicy.SIZE_LIMIT_ONLY to
+                stringResource(MR.strings.pref_translation_cache_policy_size_only),
+            TranslationCacheAutoCleanPolicy.ON_READER_EXIT_CURRENT_MANGA to
+                stringResource(MR.strings.pref_translation_cache_policy_on_exit),
+            TranslationCacheAutoCleanPolicy.ON_SWITCH_MANGA_CLEAN_OTHERS to
+                stringResource(MR.strings.pref_translation_cache_policy_on_switch),
+        )
+
         val modelsTitle = stringResource(MR.strings.pref_translation_models_card_title)
 
         return Preference.PreferenceGroup(
@@ -415,27 +503,35 @@ data object SettingsTranslationScreen : SearchableSettings {
                         context.toast(MR.strings.pref_translation_usage_stats_reset_done)
                     },
                 ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = translationPreferences.cacheMaxSizeMb,
+                    entries = maxSizeEntries,
+                    title = stringResource(MR.strings.pref_translation_cache_max_size),
+                    onValueChanged = { newMaxMb ->
+                        if (newMaxMb > 0) {
+                            val _ = translationCache.enforceSizeLimit(
+                                maxBytes = newMaxMb.toLong() * 1024L * 1024L,
+                                protectedIds = translationPreferences.protectedMangaIdSet(),
+                            )
+                            cacheRefreshCounter++
+                        }
+                        true
+                    },
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = translationPreferences.cacheAutoCleanPolicy,
+                    entries = autoCleanEntries,
+                    title = stringResource(MR.strings.pref_translation_cache_auto_clean),
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(MR.strings.pref_translation_cache_whitelist),
+                    subtitle = whitelistSubtitle,
+                    onClick = { showWhitelistDialog = true },
+                ),
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.pref_translation_clear_cache),
                     subtitle = stringResource(MR.strings.used_cache, cacheReadableSize),
-                    onClick = {
-                        scope.launch {
-                            try {
-                                val deletedCount = translationCache.clear()
-                                context.toast(
-                                    context.stringResource(
-                                        MR.strings.pref_translation_cache_cleared,
-                                        deletedCount,
-                                    ),
-                                )
-                                cacheRefreshCounter++
-                            } catch (e: Exception) {
-                                if (e is CancellationException) throw e
-                                logcat(LogPriority.ERROR, e)
-                                context.toast(MR.strings.cache_delete_error)
-                            }
-                        }
-                    },
+                    onClick = { showClearCacheDialog = true },
                 ),
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.pref_translation_model_mirror),
@@ -1144,6 +1240,218 @@ private fun RealtimeDebugLogsDialog(
                 TextButton(onClick = onDismissRequest) {
                     Text(stringResource(MR.strings.action_ok))
                 }
+            }
+        },
+    )
+}
+
+private data class WhitelistMangaCandidate(
+    val id: Long,
+    val title: String,
+    val cachedBytes: Long,
+)
+
+@Composable
+private fun CacheWhitelistDialog(
+    translationPreferences: TranslationPreferences,
+    translationCache: TranslationCache,
+    getLibraryManga: GetLibraryManga,
+    getManga: GetManga,
+    refreshKey: Int,
+    onDismissRequest: () -> Unit,
+) {
+    val context = LocalContext.current
+    val protectedIdsRaw by translationPreferences.cacheProtectedMangaIds.collectAsState()
+    val protectedIds = remember(protectedIdsRaw) {
+        protectedIdsRaw.mapNotNull { it.toLongOrNull() }.filterTo(HashSet()) { it > 0L }
+    }
+
+    val searchFieldState = rememberTextFieldState("")
+    val candidates by produceState<List<WhitelistMangaCandidate>?>(initialValue = null, refreshKey) {
+        val cachedSummary = translationCache.cachedMangaSummary()
+        val libraryItems = getLibraryManga.await()
+        val byId = LinkedHashMap<Long, WhitelistMangaCandidate>()
+
+        for (item in libraryItems) {
+            val manga = item.manga
+            byId[manga.id] = WhitelistMangaCandidate(
+                id = manga.id,
+                title = manga.title,
+                cachedBytes = cachedSummary[manga.id] ?: 0L,
+            )
+        }
+
+        val extraIds = LinkedHashSet<Long>()
+        extraIds.addAll(cachedSummary.keys)
+        extraIds.addAll(translationPreferences.protectedMangaIdSet())
+
+        for (extraId in extraIds) {
+            if (extraId <= 0L || extraId in byId) continue
+            val resolved = getManga.await(extraId)
+            val fallbackTitle = context.stringResource(
+                MR.strings.pref_translation_cache_whitelist_entry_unknown,
+                extraId,
+            )
+            byId[extraId] = WhitelistMangaCandidate(
+                id = extraId,
+                title = resolved?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle,
+                cachedBytes = cachedSummary[extraId] ?: 0L,
+            )
+        }
+
+        val initialProtected = translationPreferences.protectedMangaIdSet()
+        value = byId.values.sortedWith(
+            compareByDescending<WhitelistMangaCandidate> { it.id in initialProtected }
+                .thenByDescending { it.cachedBytes }
+                .thenBy { it.title },
+        )
+    }
+
+    val query = searchFieldState.text.toString().trim()
+    val loadedCandidates = candidates
+    val filteredCandidates = remember(loadedCandidates, query) {
+        if (loadedCandidates == null) {
+            emptyList()
+        } else if (query.isEmpty()) {
+            loadedCandidates
+        } else {
+            loadedCandidates.filter { it.title.contains(query, ignoreCase = true) }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = { Text(stringResource(MR.strings.pref_translation_cache_whitelist)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(MR.strings.pref_translation_cache_whitelist_dialog_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (loadedCandidates == null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    }
+                } else if (loadedCandidates.isEmpty()) {
+                    Text(
+                        text = stringResource(MR.strings.pref_translation_cache_whitelist_no_entries),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    if (loadedCandidates.size > 5) {
+                        OutlinedTextField(
+                            state = searchFieldState,
+                            placeholder = {
+                                Text(stringResource(MR.strings.pref_translation_cache_whitelist_search))
+                            },
+                            lineLimits = TextFieldLineLimits.SingleLine,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                    ) {
+                        items(
+                            items = filteredCandidates,
+                            key = { it.id },
+                        ) { candidate ->
+                            val isChecked = candidate.id in protectedIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        translationPreferences.setCacheProtected(candidate.id, !isChecked)
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        translationPreferences.setCacheProtected(candidate.id, checked)
+                                    },
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 8.dp),
+                                ) {
+                                    Text(
+                                        text = candidate.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    if (candidate.cachedBytes > 0L) {
+                                        Text(
+                                            text = formatBytes(context, candidate.cachedBytes),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(stringResource(MR.strings.action_ok))
+            }
+        },
+    )
+}
+
+@Composable
+private fun ClearTranslationCacheDialog(
+    protectedCount: Int,
+    onConfirm: (includeProtected: Boolean) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    var clearAllIncludingProtected by remember { mutableStateOf(protectedCount == 0) }
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = { Text(stringResource(MR.strings.pref_translation_clear_cache)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(
+                        MR.strings.pref_translation_clear_cache_dialog_message,
+                        protectedCount,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                MirrorOptionRow(
+                    selected = !clearAllIncludingProtected,
+                    label = stringResource(MR.strings.pref_translation_clear_cache_non_whitelisted),
+                    onClick = { clearAllIncludingProtected = false },
+                )
+                MirrorOptionRow(
+                    selected = clearAllIncludingProtected,
+                    label = stringResource(MR.strings.pref_translation_clear_cache_all),
+                    onClick = { clearAllIncludingProtected = true },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(clearAllIncludingProtected) }) {
+                Text(stringResource(MR.strings.action_ok))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(stringResource(MR.strings.action_cancel))
             }
         },
     )

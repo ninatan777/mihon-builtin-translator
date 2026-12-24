@@ -207,6 +207,9 @@ class ReaderViewModel(
     private var activePageStatusJob: Job? = null
     private var translationWatchJob: Job? = null
 
+    @Volatile
+    private var translationSessionToken: Long = -1L
+
     /**
      * The time the chapter was started reading
      */
@@ -337,7 +340,10 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
-        translationCoordinator.cancelAll()
+        translationCoordinator.endMangaSession(
+            sessionToken = translationSessionToken,
+            mangaId = mangaId,
+        )
         val currentChapters = state.value.viewerChapters
         if (currentChapters != null) {
             currentChapters.unref()
@@ -365,17 +371,21 @@ class ReaderViewModel(
         withContext(Dispatchers.IO) {
             try {
                 val manga = getManga.await(mangaId) ?: error("Requested manga of id $mangaId not found")
+                translationSessionToken = translationCoordinator.beginMangaSession(manga.id)
                 val source = sourceManager.getOrStub(manga.source)
                 incognitoMode = getIncognitoState.await(manga.source)
                 val initialTranslationEnabled = translationPreferences.isEnabledForManga(manga.id, source.language)
+                val initialCacheProtected = translationPreferences.isCacheProtected(manga.id)
                 translationDebugLogger.info("READER") {
-                    "Opened reader mangaId=${manga.id} lang=${source.language} translationEnabled=$initialTranslationEnabled"
+                    "Opened reader mangaId=${manga.id} lang=${source.language} " +
+                        "translationEnabled=$initialTranslationEnabled token=$translationSessionToken"
                 }
                 mutableState.update {
                     it.copy(
                         manga = manga,
                         source = source,
                         translationEnabled = initialTranslationEnabled,
+                        isMangaCacheProtected = initialCacheProtected,
                     )
                 }
                 startTranslationObservers(manga, source)
@@ -414,7 +424,7 @@ class ReaderViewModel(
         chapter: ReaderChapter,
     ): ViewerChapters {
         if (activeChapter != null && activeChapter != chapter) {
-            translationCoordinator.cancelAll()
+            translationCoordinator.cancelActiveWorkForSession(translationSessionToken)
         }
         loader.loadChapter(chapter)
 
@@ -980,8 +990,14 @@ class ReaderViewModel(
                         if (enabled) {
                             scheduleActivePageTranslation()
                         } else {
-                            translationCoordinator.cancelAll()
+                            translationCoordinator.cancelActiveWorkForSession(translationSessionToken)
                         }
+                    }
+            }
+            launch {
+                translationPreferences.isCacheProtectedFlow(manga.id)
+                    .collect { isProtected ->
+                        mutableState.update { it.copy(isMangaCacheProtected = isProtected) }
                     }
             }
             launch {
@@ -1057,9 +1073,19 @@ class ReaderViewModel(
         if (newEnabled) {
             scheduleActivePageTranslation()
         } else {
-            translationCoordinator.cancelAll()
+            translationCoordinator.cancelActiveWorkForSession(translationSessionToken)
         }
         return newEnabled
+    }
+
+    fun toggleMangaCacheProtection(): Boolean {
+        if (mangaId <= 0L) return false
+        val protected = translationPreferences.toggleCacheProtected(mangaId)
+        mutableState.update { it.copy(isMangaCacheProtected = protected) }
+        translationDebugLogger.info("READER") {
+            "Toggled manga cache whitelist mangaId=$mangaId protected=$protected"
+        }
+        return protected
     }
 
     fun toggleShowOriginalForCurrentPage() {
@@ -1276,6 +1302,7 @@ class ReaderViewModel(
         val dialog: Dialog? = null,
         val menuVisible: Boolean = false,
         val translationEnabled: Boolean = false,
+        val isMangaCacheProtected: Boolean = false,
         val currentPageTranslationStatus: TranslationStatus = TranslationStatus.Idle,
         val currentPageShowingOriginal: Boolean = false,
         val currentPageHasTranslation: Boolean = false,

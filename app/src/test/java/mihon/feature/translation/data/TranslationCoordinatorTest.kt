@@ -4,17 +4,21 @@ import android.graphics.Bitmap
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import mihon.feature.translation.data.vision.PlaceholderOcrEngine
@@ -26,6 +30,7 @@ import mihon.feature.translation.domain.engine.TextTranslator
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TextBlock
 import mihon.feature.translation.domain.model.TranslationBatchResult
+import mihon.feature.translation.domain.model.TranslationCacheAutoCleanPolicy
 import mihon.feature.translation.domain.model.TranslationContext
 import mihon.feature.translation.domain.model.TranslationStatus
 import org.junit.jupiter.api.Test
@@ -264,4 +269,197 @@ class TranslationCoordinatorTest {
             preferences.getStats().pagesTranslated shouldBe 3L
             preferences.getStats().totalTokens shouldBe 186L
         }
+
+    @Test
+    fun `isolates dialogue context across manga switches and guards against late responses or stale onCleared`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+            val fakeBitmap = mockk<Bitmap>(relaxed = true)
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+            coEvery { detector.detect(any()) } returns listOf(
+                TextBlock(1, 10f, 10f, 60f, 140f, isVertical = true, originalText = ""),
+            )
+            coEvery { ocr.recognize(any(), any(), any()) } answers {
+                listOf(TextBlock(1, 10f, 10f, 60f, 140f, isVertical = true, originalText = "先輩、急ごう！"))
+            }
+            coEvery { typesetter.render(any(), any(), any(), any()) } returns fakeBitmap
+
+            val bookADeferredPage1 = CompletableDeferred<TranslationBatchResult>()
+            val bookBCapturedContexts = mutableListOf<TranslationContext>()
+
+            coEvery { translator.translatePage(any(), any()) } coAnswers {
+                val ctx = secondArg<TranslationContext>()
+                if (ctx.mangaTitle == "Book A_slow") {
+                    bookADeferredPage1.await()
+                } else if (ctx.mangaTitle == "Book A") {
+                    TranslationBatchResult.Success(
+                        translations = mapOf(1 to "前辈，快走吧！"),
+                        engineUsed = "deepseek-chat",
+                    )
+                } else {
+                    bookBCapturedContexts.add(ctx)
+                    TranslationBatchResult.Success(
+                        translations = mapOf(1 to "第二本书的台词"),
+                        engineUsed = "deepseek-chat",
+                    )
+                }
+            }
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(0)
+            }
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = makeCache(),
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = { fakeBitmap },
+                encodeBitmap = { "rendered".encodeToByteArray() },
+            )
+
+            // 1. Translate Book A page 0 so Book A records dialogue history at (mangaId=101, chapterId=100, page=0)
+            val tokenA = coordinator.beginMangaSession(mangaId = 101L)
+            val bookAPages = makeChapterPages(chapterId = 100L, count = 2)
+            coordinator.onPageSelected(bookAPages, currentIndex = 0, mangaId = 101L, mangaTitle = "Book A")
+            advanceUntilIdle()
+            bookAPages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+
+            // 2. Start an in-flight slow request on Book A page 1
+            coordinator.onPageSelected(bookAPages, currentIndex = 1, mangaId = 101L, mangaTitle = "Book A_slow")
+            runCurrent()
+
+            // 3. Before Book A finishes, user opens Book B (mangaId=202, even with identical chapterId=100!)
+            val tokenB = coordinator.beginMangaSession(mangaId = 202L)
+            // Book A's old Activity onCleared() runs AFTER Book B started — must NOT cancel Book B!
+            coordinator.endMangaSession(sessionToken = tokenA, mangaId = 101L)
+
+            // Unblock any dangling Book A response
+            bookADeferredPage1.complete(
+                TranslationBatchResult.Success(
+                    translations = mapOf(1 to "来自旧书的延迟响应"),
+                    engineUsed = "deepseek-chat",
+                ),
+            )
+
+            val bookBPages = listOf(0, 1).map { idx ->
+                ReaderPage(
+                    index = idx,
+                    stream = { ByteArrayInputStream("book-b-image-$idx".encodeToByteArray()) },
+                ).apply {
+                    chapter = ReaderChapter(Chapter.create().copy(id = 100L, name = "Ch 1"))
+                    status = Page.State.Ready
+                }
+            }
+            // Translate Book B page 1 directly: prior context from Book A page 0 MUST NOT bleed into Book B!
+            coordinator.onPageSelected(bookBPages, currentIndex = 1, mangaId = 202L, mangaTitle = "Book B")
+            advanceUntilIdle()
+
+            bookBPages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            bookBCapturedContexts.single().previousPagesContext.shouldBeEmpty()
+            bookAPages[1].translatedStream shouldBe null
+
+            coordinator.endMangaSession(sessionToken = tokenB, mangaId = 202L)
+            advanceUntilIdle()
+        }
+
+    @Test
+    fun `applies auto-clean policies on reader exit and manga switch while preserving whitelisted manga`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val detector = mockk<TextDetector>()
+        val ocr = mockk<OcrEngine>()
+        val translator = mockk<TextTranslator>()
+        val typesetter = mockk<ImageTypesetter>()
+        val fakeBitmap = mockk<Bitmap>(relaxed = true)
+
+        every { detector.isAvailable } returns true
+        every { ocr.isAvailable } returns true
+        coEvery { detector.detect(any()) } returns listOf(
+            TextBlock(1, 10f, 10f, 60f, 140f, isVertical = true, originalText = ""),
+        )
+        coEvery { ocr.recognize(any(), any(), any()) } returns listOf(
+            TextBlock(1, 10f, 10f, 60f, 140f, isVertical = true, originalText = "テスト"),
+        )
+        coEvery { translator.translatePage(any(), any()) } returns TranslationBatchResult.Success(
+            translations = mapOf(1 to "测试"),
+            engineUsed = "deepseek-chat",
+        )
+        coEvery { typesetter.render(any(), any(), any(), any()) } returns fakeBitmap
+
+        val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+            preloadPages.set(0)
+            cacheAutoCleanPolicy.set(TranslationCacheAutoCleanPolicy.ON_READER_EXIT_CURRENT_MANGA)
+            setCacheProtected(mangaId = 202L, protected = true)
+        }
+        val cache = makeCache()
+        val coordinator = TranslationCoordinator(
+            textDetector = detector,
+            ocrEngine = ocr,
+            textTranslator = translator,
+            imageTypesetter = typesetter,
+            cache = cache,
+            preferences = preferences,
+            parentScope = backgroundScope,
+            dispatcher = dispatcher,
+            decodeBitmap = { fakeBitmap },
+            encodeBitmap = { ByteArray(600) { 0x11 } },
+        )
+
+        // Unprotected Book 101 -> cache is cleaned on exit
+        val token101 = coordinator.beginMangaSession(101L)
+        val pages101 = listOf(
+            ReaderPage(index = 0, stream = { ByteArrayInputStream("m101-p0".encodeToByteArray()) }).apply {
+                chapter = ReaderChapter(Chapter.create().copy(id = 1L))
+                status = Page.State.Ready
+            },
+        )
+        coordinator.onPageSelected(pages101, currentIndex = 0, mangaId = 101L, mangaTitle = "Unprotected")
+        advanceUntilIdle()
+        cache.cachedMangaSummary()[101L] shouldNotBe null
+
+        coordinator.endMangaSession(token101, mangaId = 101L)
+        advanceUntilIdle()
+        cache.cachedMangaSummary()[101L] shouldBe null
+
+        // Whitelisted Book 202 -> cache is preserved on exit AND on switch to Book 303!
+        val token202 = coordinator.beginMangaSession(202L)
+        val pages202 = listOf(
+            ReaderPage(index = 0, stream = { ByteArrayInputStream("m202-p0".encodeToByteArray()) }).apply {
+                chapter = ReaderChapter(Chapter.create().copy(id = 2L))
+                status = Page.State.Ready
+            },
+        )
+        coordinator.onPageSelected(pages202, currentIndex = 0, mangaId = 202L, mangaTitle = "Protected")
+        advanceUntilIdle()
+        coordinator.endMangaSession(token202, mangaId = 202L)
+        advanceUntilIdle()
+        cache.cachedMangaSummary()[202L] shouldNotBe null
+
+        // Switch policy to ON_SWITCH_MANGA_CLEAN_OTHERS: seed unprotected Book 101, then switch to Book 303
+        preferences.cacheAutoCleanPolicy.set(TranslationCacheAutoCleanPolicy.ON_SWITCH_MANGA_CLEAN_OTHERS)
+        val _ = coordinator.beginMangaSession(101L)
+        val pages101Again = listOf(
+            ReaderPage(index = 0, stream = { ByteArrayInputStream("m101-p0-again".encodeToByteArray()) }).apply {
+                chapter = ReaderChapter(Chapter.create().copy(id = 1L))
+                status = Page.State.Ready
+            },
+        )
+        coordinator.onPageSelected(pages101Again, currentIndex = 0, mangaId = 101L, mangaTitle = "Unprotected")
+        advanceUntilIdle()
+        cache.cachedMangaSummary().keys shouldBe setOf(202L, 101L)
+
+        // Switching to Book 303 evicts unprotected 101L while preserving whitelisted 202L!
+        val _ = coordinator.beginMangaSession(303L)
+        advanceUntilIdle()
+        cache.cachedMangaSummary().keys shouldBe setOf(202L)
+    }
 }
