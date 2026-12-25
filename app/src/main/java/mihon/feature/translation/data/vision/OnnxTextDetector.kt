@@ -49,7 +49,7 @@ class OnnxTextDetector(
         modelManager.registerOnModelChanged { changedIds ->
             if (TranslationModelId.DETECTOR in changedIds) {
                 appScope.launch(Dispatchers.IO) {
-                    closeSession()
+                    closeSessions()
                 }
             }
         }
@@ -102,7 +102,15 @@ class OnnxTextDetector(
         finalBlocks
     }
 
-    suspend fun closeSession() {
+    override suspend fun warmUp(): Unit = withContext(Dispatchers.IO) {
+        if (!isAvailable) return@withContext
+        sessionMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            val _ = getOrLoadSessionLocked()
+        }
+    }
+
+    override suspend fun closeSessions() {
         sessionMutex.withLock {
             closeSessionLocked()
         }
@@ -133,24 +141,47 @@ class OnnxTextDetector(
         closeSessionLocked()
         val loadMark = TimeSource.Monotonic.markNow()
         val env = OrtEnvironment.getEnvironment()
-        val options = OrtSession.SessionOptions().apply {
-            val threads = min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
-            setIntraOpNumThreads(threads)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        val threads = min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+        val (session, ep) = createSessionWithXnnpackFallback(
+            env = env,
+            modelPath = modelFile.absolutePath,
+            threads = threads,
+        )
+        cachedSession = session
+        loadedVersion = currentVersion
+        loadedFilePath = modelFile.absolutePath
+        debugLogger.info(STAGE) {
+            val inputsDesc = session.inputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
+            val outputsDesc = session.outputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
+            "Loaded detector_int8.onnx (ep=$ep) in ${loadMark.elapsedNow().inWholeMilliseconds}ms | " +
+                "inputs=[$inputsDesc] outputs=[$outputsDesc]"
         }
-        return options.use { opts ->
-            val session = env.createSession(modelFile.absolutePath, opts)
-            cachedSession = session
-            loadedVersion = currentVersion
-            loadedFilePath = modelFile.absolutePath
-            debugLogger.info(STAGE) {
-                val inputsDesc = session.inputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
-                val outputsDesc = session.outputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
-                "Loaded detector_int8.onnx in ${loadMark.elapsedNow().inWholeMilliseconds}ms | " +
-                    "inputs=[$inputsDesc] outputs=[$outputsDesc]"
+        return session
+    }
+
+    private fun createSessionWithXnnpackFallback(
+        env: OrtEnvironment,
+        modelPath: String,
+        threads: Int,
+    ): Pair<OrtSession, String> {
+        val xnnpackSession = runCatching {
+            OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(threads)
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                env.createSession(modelPath, opts)
             }
-            session
+        }.getOrNull()
+        if (xnnpackSession != null) {
+            return xnnpackSession to "xnnpack"
         }
+
+        val cpuSession = OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(threads)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(modelPath, opts)
+        }
+        return cpuSession to "cpu"
     }
 
     private fun runTileDetection(
@@ -234,10 +265,15 @@ class OnnxTextDetector(
                 } catch (_: Exception) {
                 }
             }
-            if (resizedBitmap != null && resizedBitmap !== tileBitmap && resizedBitmap !== fullBitmap) {
+            if (
+                resizedBitmap != null &&
+                resizedBitmap !== tileBitmap &&
+                resizedBitmap !== fullBitmap &&
+                !resizedBitmap.isRecycled
+            ) {
                 resizedBitmap.recycle()
             }
-            if (!isFullImage && tileBitmap !== fullBitmap) {
+            if (!isFullImage && tileBitmap !== fullBitmap && !tileBitmap.isRecycled) {
                 tileBitmap.recycle()
             }
         }

@@ -1251,8 +1251,10 @@
     <string name="translation_status_network_error">Network error</string>
     <string name="translation_status_error">Translation error</string>
     <string name="translation_error_api_key_missing">Cloud API key is not configured</string>
-    <string name="translation_error_auth_failed">API key authentication failed (HTTP 401/403)</string>
-    <string name="translation_error_rate_limited">Rate limit exceeded (HTTP 429), please retry later</string>
+    <string name="translation_error_auth_failed">API key is invalid or unauthorized (HTTP 401/403) — check API Key in Translation Settings</string>
+    <string name="translation_error_insufficient_balance">API account balance is insufficient (HTTP 402) — top up or switch provider</string>
+    <string name="translation_error_model_or_url_not_found">Model name or API Base URL not found (HTTP 404) — check Model and Base URL</string>
+    <string name="translation_error_rate_limited">Rate limit exceeded (HTTP 429), please retry shortly</string>
     <string name="translation_error_content_filtered">Blocked by provider content filter</string>
     <string name="translation_error_server_http">Provider server error (HTTP %1$d)</string>
     <string name="translation_error_network">Network request failed, check connection or Base URL</string>
@@ -1320,4 +1322,10 @@
     <string name="pref_translation_clear_cache_target_both">Both translation results &amp; chapter image cache</string>
     <string name="pref_translation_clear_cache_chapter_note">Only temporary online chapter image cache (%1$s) is cleared; manually downloaded offline chapters are never deleted.</string>
     <string name="pref_translation_cache_cleared_both">Cleared %1$d translation entries and %2$d cached chapter image entries</string>
+    <string name="translation_status_ocr_pending_action">Install OCR • Setup</string>
+    <string name="translation_status_local_pending_action">Local LLM • Setup</string>
+    <string name="translation_status_api_key_missing_action">Set API Key →</string>
+    <string name="translation_status_auth_invalid_action">Invalid Key • Setup</string>
+    <string name="translation_status_quota_402_action">No Balance • Setup</string>
+    <string name="translation_status_not_found_404_action">Bad Model/URL • Setup</string>
 </resources>

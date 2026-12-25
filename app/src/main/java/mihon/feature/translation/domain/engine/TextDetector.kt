@@ -7,4 +7,8 @@ interface TextDetector {
     val isAvailable: Boolean
 
     suspend fun detect(bitmap: Bitmap): List<TextBlock>
+
+    suspend fun warmUp() {}
+
+    suspend fun closeSessions() {}
 }

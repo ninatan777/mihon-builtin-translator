@@ -41,123 +41,132 @@ class CanvasTypesetter(
         val mark = TimeSource.Monotonic.markNow()
         val output = original.copy(Bitmap.Config.ARGB_8888, true)
             ?: return@withContext original
-        val renderable = blocks.filter { TypesetterLayout.shouldRenderBlock(it, sfxMode) }
-        if (renderable.isEmpty()) {
-            return@withContext output
-        }
-
-        val canvas = Canvas(output)
-        val activeTypeface = fontManager.currentTypeface()
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            typeface = activeTypeface
-            style = Paint.Style.FILL
-        }
-        val strokePaint = Paint(fillPaint).apply {
-            style = Paint.Style.STROKE
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
-        }
-        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-
-        val imageWidth = output.width
-        val imageHeight = output.height
-        var bubbleFilledCount = 0
-        var strokeInpaintedCount = 0
-
-        for (block in renderable) {
-            val clampedBox = clampBlockBox(block, imageWidth, imageHeight) ?: continue
-            val roi = TypesetterInpainter.computeRoiBounds(clampedBox, imageWidth, imageHeight) ?: continue
-            val roiW = roi.width
-            val roiH = roi.height
-            val roiPixels = IntArray(roiW * roiH)
-            output.getPixels(roiPixels, 0, roiW, roi.left, roi.top, roiW, roiH)
-
-            val inpaint = TypesetterInpainter.inpaintRoi(
-                roiPixels = roiPixels,
-                roiWidth = roiW,
-                roiHeight = roiH,
-                roiLeft = roi.left,
-                roiTop = roi.top,
-                blockRect = clampedBox,
-                isFreeText = block.isFreeText,
-                isSfx = block.isSfx,
-                sfxMode = sfxMode,
-                explicitBackgroundColor = block.backgroundColor,
-                explicitTextColor = block.textColor,
-            )
-
-            if (inpaint.modifiedPixelCount > 0) {
-                output.setPixels(roiPixels, 0, roiW, roi.left, roi.top, roiW, roiH)
-            }
-            when (inpaint.mode) {
-                InpaintMode.BUBBLE_INTERIOR_FILL -> bubbleFilledCount++
-                InpaintMode.STROKE_MASK_INPAINT -> strokeInpaintedCount++
-                InpaintMode.NO_ERASE_FLOATING -> Unit
+        var renderCompleted = false
+        try {
+            val renderable = blocks.filter { TypesetterLayout.shouldRenderBlock(it, sfxMode) }
+            if (renderable.isEmpty()) {
+                renderCompleted = true
+                return@withContext output
             }
 
-            val layoutRect = RectF(
-                inpaint.layoutBox.left,
-                inpaint.layoutBox.top,
-                inpaint.layoutBox.right,
-                inpaint.layoutBox.bottom,
-            )
-            val vertical = TypesetterLayout.shouldUseVerticalLayout(block)
-            val plan = TypesetterLayout.computeOptimalLayout(
-                text = block.translatedText,
-                boxWidth = layoutRect.width(),
-                boxHeight = layoutRect.height(),
-                vertical = vertical,
-                fontScale = fontScale,
-                measureTextWidth = { str, sizePx ->
-                    fillPaint.textSize = sizePx
-                    fillPaint.measureText(str)
-                },
-            )
-
-            val drawStroke = inpaint.mode != InpaintMode.BUBBLE_INTERIOR_FILL
-            val strokeRatio = if (inpaint.mode == InpaintMode.NO_ERASE_FLOATING) {
-                FLOATING_NO_ERASE_STROKE_RATIO
-            } else {
-                INPAINTED_FLOATING_STROKE_RATIO
+            val canvas = Canvas(output)
+            val activeTypeface = fontManager.currentTypeface()
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                typeface = activeTypeface
+                style = Paint.Style.FILL
             }
-            val strokeWidthPx = if (drawStroke) {
-                max(MIN_STROKE_WIDTH_PX, plan.fontSizePx * strokeRatio)
-            } else {
-                0f
+            val strokePaint = Paint(fillPaint).apply {
+                style = Paint.Style.STROKE
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+            }
+            val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
             }
 
-            if (inpaint.mode == InpaintMode.STROKE_MASK_INPAINT && inpaint.needsClutterGlow) {
-                drawTightFeatheredTextGlow(
+            val imageWidth = output.width
+            val imageHeight = output.height
+            var bubbleFilledCount = 0
+            var strokeInpaintedCount = 0
+
+            for (block in renderable) {
+                val clampedBox = clampBlockBox(block, imageWidth, imageHeight) ?: continue
+                val roi = TypesetterInpainter.computeRoiBounds(clampedBox, imageWidth, imageHeight) ?: continue
+                val roiW = roi.width
+                val roiH = roi.height
+                val roiPixels = IntArray(roiW * roiH)
+                output.getPixels(roiPixels, 0, roiW, roi.left, roi.top, roiW, roiH)
+
+                val inpaint = TypesetterInpainter.inpaintRoi(
+                    roiPixels = roiPixels,
+                    roiWidth = roiW,
+                    roiHeight = roiH,
+                    roiLeft = roi.left,
+                    roiTop = roi.top,
+                    blockRect = clampedBox,
+                    isFreeText = block.isFreeText,
+                    isSfx = block.isSfx,
+                    sfxMode = sfxMode,
+                    explicitBackgroundColor = block.backgroundColor,
+                    explicitTextColor = block.textColor,
+                )
+
+                if (inpaint.modifiedPixelCount > 0) {
+                    output.setPixels(roiPixels, 0, roiW, roi.left, roi.top, roiW, roiH)
+                }
+                when (inpaint.mode) {
+                    InpaintMode.BUBBLE_INTERIOR_FILL -> bubbleFilledCount++
+                    InpaintMode.STROKE_MASK_INPAINT -> strokeInpaintedCount++
+                    InpaintMode.NO_ERASE_FLOATING -> Unit
+                }
+
+                val layoutRect = RectF(
+                    inpaint.layoutBox.left,
+                    inpaint.layoutBox.top,
+                    inpaint.layoutBox.right,
+                    inpaint.layoutBox.bottom,
+                )
+                val vertical = TypesetterLayout.shouldUseVerticalLayout(block)
+                val plan = TypesetterLayout.computeOptimalLayout(
+                    text = block.translatedText,
+                    boxWidth = layoutRect.width(),
+                    boxHeight = layoutRect.height(),
+                    vertical = vertical,
+                    fontScale = fontScale,
+                    measureTextWidth = { str, sizePx ->
+                        fillPaint.textSize = sizePx
+                        fillPaint.measureText(str)
+                    },
+                )
+
+                val drawStroke = inpaint.mode != InpaintMode.BUBBLE_INTERIOR_FILL
+                val strokeRatio = if (inpaint.mode == InpaintMode.NO_ERASE_FLOATING) {
+                    FLOATING_NO_ERASE_STROKE_RATIO
+                } else {
+                    INPAINTED_FLOATING_STROKE_RATIO
+                }
+                val strokeWidthPx = if (drawStroke) {
+                    max(MIN_STROKE_WIDTH_PX, plan.fontSizePx * strokeRatio)
+                } else {
+                    0f
+                }
+
+                if (inpaint.mode == InpaintMode.STROKE_MASK_INPAINT && inpaint.needsClutterGlow) {
+                    drawTightFeatheredTextGlow(
+                        canvas = canvas,
+                        rect = layoutRect,
+                        plan = plan,
+                        glowBaseColor = inpaint.strokeColor,
+                        fillPaint = fillPaint,
+                        glowPaint = glowPaint,
+                    )
+                }
+
+                drawTextPlan(
                     canvas = canvas,
                     rect = layoutRect,
                     plan = plan,
-                    glowBaseColor = inpaint.strokeColor,
+                    textColor = inpaint.textColor,
+                    strokeColor = inpaint.strokeColor,
+                    drawStroke = drawStroke,
+                    strokeWidthPx = strokeWidthPx,
                     fillPaint = fillPaint,
-                    glowPaint = glowPaint,
+                    strokePaint = strokePaint,
                 )
             }
 
-            drawTextPlan(
-                canvas = canvas,
-                rect = layoutRect,
-                plan = plan,
-                textColor = inpaint.textColor,
-                strokeColor = inpaint.strokeColor,
-                drawStroke = drawStroke,
-                strokeWidthPx = strokeWidthPx,
-                fillPaint = fillPaint,
-                strokePaint = strokePaint,
-            )
+            debugLogger.debug("TYPESET") {
+                "Rendered ${renderable.size} blocks (bubble=$bubbleFilledCount, inpaint=$strokeInpaintedCount) " +
+                    "on ${imageWidth}x$imageHeight fontScale=$fontScale sfx=$sfxMode " +
+                    "in ${mark.elapsedNow().inWholeMilliseconds}ms"
+            }
+            renderCompleted = true
+            output
+        } finally {
+            if (!renderCompleted && output !== original && !output.isRecycled) {
+                output.recycle()
+            }
         }
-
-        debugLogger.debug("TYPESET") {
-            "Rendered ${renderable.size} blocks (bubble=$bubbleFilledCount, inpaint=$strokeInpaintedCount) " +
-                "on ${imageWidth}x$imageHeight fontScale=$fontScale sfx=$sfxMode " +
-                "in ${mark.elapsedNow().inWholeMilliseconds}ms"
-        }
-        output
     }
 
     private fun clampBlockBox(block: TextBlock, imageWidth: Int, imageHeight: Int): NormalizedBox? {
@@ -308,6 +317,9 @@ class CanvasTypesetter(
                             glyph = glyph,
                             cx = cx,
                             cy = cy,
+                            baseFontSizePx = plan.fontSizePx,
+                            maxCellWidthPx = plan.columnSpacingPx * 0.92f,
+                            baseStrokeWidthPx = strokeWidthPx,
                             glyphCenterOffsetY = glyphCenterOffsetY,
                             drawStroke = drawStroke,
                             fillPaint = fillPaint,
@@ -342,13 +354,34 @@ class CanvasTypesetter(
         glyph: TypesetterLayout.VerticalGlyph,
         cx: Float,
         cy: Float,
+        baseFontSizePx: Float,
+        maxCellWidthPx: Float,
+        baseStrokeWidthPx: Float,
         glyphCenterOffsetY: Float,
         drawStroke: Boolean,
         fillPaint: Paint,
         strokePaint: Paint,
         boundsScratch: Rect,
     ) {
-        val str = glyph.char.toString()
+        if (glyph.isTateChuYoko) {
+            drawTateChuYokoGlyph(
+                canvas = canvas,
+                glyph = glyph,
+                cx = cx,
+                cy = cy,
+                baseFontSizePx = baseFontSizePx,
+                maxCellWidthPx = maxCellWidthPx,
+                baseStrokeWidthPx = baseStrokeWidthPx,
+                glyphCenterOffsetY = glyphCenterOffsetY,
+                drawStroke = drawStroke,
+                fillPaint = fillPaint,
+                strokePaint = strokePaint,
+                boundsScratch = boundsScratch,
+            )
+            return
+        }
+
+        val str = glyph.text
         if (glyph.rotateDegrees != 0f || glyph.centerByInkBounds) {
             val prevFillAlign = fillPaint.textAlign
             val prevStrokeAlign = strokePaint.textAlign
@@ -385,6 +418,112 @@ class CanvasTypesetter(
                 canvas.drawText(str, cx, cy + glyphCenterOffsetY, strokePaint)
             }
             canvas.drawText(str, cx, cy + glyphCenterOffsetY, fillPaint)
+        }
+    }
+
+    private fun drawTateChuYokoGlyph(
+        canvas: Canvas,
+        glyph: TypesetterLayout.VerticalGlyph,
+        cx: Float,
+        cy: Float,
+        baseFontSizePx: Float,
+        maxCellWidthPx: Float,
+        baseStrokeWidthPx: Float,
+        glyphCenterOffsetY: Float,
+        drawStroke: Boolean,
+        fillPaint: Paint,
+        strokePaint: Paint,
+        boundsScratch: Rect,
+    ) {
+        val str = glyph.text
+        val prevFillSize = fillPaint.textSize
+        val prevStrokeSize = strokePaint.textSize
+        val prevStrokeWidth = strokePaint.strokeWidth
+        val prevFillAlign = fillPaint.textAlign
+        val prevStrokeAlign = strokePaint.textAlign
+
+        try {
+            fillPaint.textAlign = Paint.Align.LEFT
+            strokePaint.textAlign = Paint.Align.LEFT
+            val targetSize = (baseFontSizePx * glyph.fontScaleFactor).coerceAtLeast(TypesetterLayout.MIN_FONT_SIZE_PX)
+            fillPaint.textSize = targetSize
+            strokePaint.textSize = targetSize
+            strokePaint.strokeWidth = if (drawStroke) {
+                max(MIN_STROKE_WIDTH_PX * 0.8f, baseStrokeWidthPx * glyph.fontScaleFactor)
+            } else {
+                0f
+            }
+
+            val isFullwidthPunctPair = str.length == 2 && str.all { it == '！' || it == '？' }
+            if (isFullwidthPunctPair) {
+                val firstStr = str[0].toString()
+                val secondStr = str[1].toString()
+                fillPaint.getTextBounds(firstStr, 0, 1, boundsScratch)
+                val b0Left = boundsScratch.left
+                val b0Width = boundsScratch.width().coerceAtLeast(1)
+                val b0Top = boundsScratch.top
+                val b0Bottom = boundsScratch.bottom
+
+                fillPaint.getTextBounds(secondStr, 0, 1, boundsScratch)
+                val b1Left = boundsScratch.left
+                val b1Width = boundsScratch.width().coerceAtLeast(1)
+                val b1Top = boundsScratch.top
+                val b1Bottom = boundsScratch.bottom
+
+                val gap = targetSize * 0.14f
+                val totalInkWidth = b0Width + gap + b1Width
+                val startInkX = -totalInkWidth * 0.5f
+                val drawX0 = startInkX - b0Left
+                val drawX1 = startInkX + b0Width + gap - b1Left
+                val unionTop = min(b0Top, b1Top)
+                val unionBottom = max(b0Bottom, b1Bottom)
+                val drawY = -(unionTop + unionBottom) * 0.5f
+
+                canvas.withTranslation(cx, cy) {
+                    if (drawStroke) {
+                        drawText(firstStr, drawX0, drawY, strokePaint)
+                        drawText(secondStr, drawX1, drawY, strokePaint)
+                    }
+                    drawText(firstStr, drawX0, drawY, fillPaint)
+                    drawText(secondStr, drawX1, drawY, fillPaint)
+                }
+                return
+            }
+
+            val measuredW = fillPaint.measureText(str)
+            if (measuredW > maxCellWidthPx && measuredW > 0f && maxCellWidthPx > 0f) {
+                val fitScale = (maxCellWidthPx / measuredW).coerceIn(0.65f, 1f)
+                val fittedSize = targetSize * fitScale
+                fillPaint.textSize = fittedSize
+                strokePaint.textSize = fittedSize
+                if (drawStroke) {
+                    strokePaint.strokeWidth *= fitScale
+                }
+            }
+
+            fillPaint.getTextBounds(str, 0, str.length, boundsScratch)
+            val drawX: Float
+            val drawY: Float
+            if (!boundsScratch.isEmpty) {
+                drawX = -(boundsScratch.left + boundsScratch.right) * 0.5f
+                drawY = -(boundsScratch.top + boundsScratch.bottom) * 0.5f
+            } else {
+                drawX = -fillPaint.measureText(str) * 0.5f
+                drawY = glyphCenterOffsetY * glyph.fontScaleFactor
+            }
+
+            canvas.withTranslation(cx, cy) {
+                if (drawStroke) {
+                    drawText(str, drawX, drawY, strokePaint)
+                }
+                drawText(str, drawX, drawY, fillPaint)
+            }
+        } finally {
+            fillPaint.textSize = prevFillSize
+            strokePaint.textSize = prevStrokeSize
+            strokePaint.strokeWidth = prevStrokeWidth
+            fillPaint.textAlign = prevFillAlign
+            strokePaint.textAlign = prevStrokeAlign
         }
     }
 

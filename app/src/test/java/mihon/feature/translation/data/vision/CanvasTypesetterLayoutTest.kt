@@ -1,6 +1,7 @@
 package mihon.feature.translation.data.vision
 
 import io.kotest.matchers.floats.shouldBeGreaterThan
+import io.kotest.matchers.floats.shouldBeGreaterThanOrEqual
 import io.kotest.matchers.floats.shouldBeLessThan
 import io.kotest.matchers.floats.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
@@ -202,5 +203,42 @@ class CanvasTypesetterLayoutTest {
 
         horizontalPlan.maxLineWidthPx shouldBeLessThanOrEqual 240f
         horizontalPlan.totalHeightPx shouldBeLessThanOrEqual 110f
+    }
+
+    @Test
+    fun `groups paired vertical punctuation and standalone 2-char digits or uppercase tokens into tate-chu-yoko`() {
+        val punctPairs = listOf("！？", "？！", "！！", "？？", "!?", "?!", "!!", "??")
+        for (pair in punctPairs) {
+            val col = TypesetterLayout.wrapVerticalColumns("真的$pair", maxCharsPerColumn = 10).single()
+            col.map { it.text } shouldBe listOf("真", "的", pair)
+            val tcy = col.last()
+            tcy.isTateChuYoko shouldBe true
+            tcy.rotateDegrees shouldBe 0f
+            tcy.centerByInkBounds shouldBe true
+            tcy.fontScaleFactor shouldBeGreaterThanOrEqual 0.78f
+            tcy.fontScaleFactor shouldBeLessThanOrEqual 0.90f
+        }
+
+        // Paired closing punctuation obeys kinsoku so "！？" does not start a new vertical column alone
+        val kinsokuCols = TypesetterLayout.wrapVerticalColumns("真的吗！？太好了", maxCharsPerColumn = 3)
+        kinsokuCols.map { col -> col.map { it.text } } shouldBe listOf(
+            listOf("真", "的"),
+            listOf("吗", "！？", "太"),
+            listOf("好", "了"),
+        )
+
+        // Standalone 2-char digits & uppercase tokens merge into 1 horizontal cell
+        val tokenCol = TypesetterLayout.wrapVerticalColumns("第18话OK！HP满3D", maxCharsPerColumn = 20).single()
+        tokenCol.map { it.text } shouldBe listOf("第", "18", "话", "OK", "！", "HP", "满", "3D")
+        val tcyTokens = tokenCol.filter { it.isTateChuYoko }
+        tcyTokens.map { it.text } shouldBe listOf("18", "OK", "HP", "3D")
+        for (glyph in tcyTokens) {
+            glyph.fontScaleFactor shouldBeGreaterThanOrEqual 0.78f
+            glyph.fontScaleFactor shouldBeLessThanOrEqual 0.90f
+        }
+
+        // 3+ char numbers/acronyms and lowercase words stay ungrouped
+        val ungrouped = TypesetterLayout.wrapVerticalColumns("100%与2026年HTML或mp3", maxCharsPerColumn = 30).single()
+        ungrouped.none { it.isTateChuYoko } shouldBe true
     }
 }

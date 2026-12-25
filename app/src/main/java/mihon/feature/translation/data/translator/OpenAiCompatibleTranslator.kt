@@ -8,6 +8,7 @@ import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.jsonMime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -34,6 +35,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
 @SingleIn(AppScope::class)
@@ -107,55 +109,92 @@ class OpenAiCompatibleTranslator(
             thinking = thinkingConfig,
         )
 
-        val requestBody = requestJson.encodeToString(requestPayload).toRequestBody(jsonMime)
+        val encodedBody = requestJson.encodeToString(requestPayload)
         val headers = Headers.Builder()
             .add("Authorization", "Bearer $apiKey")
             .add("Accept", "application/json")
             .build()
-        val request = POST(
-            url = endpointUrl,
-            headers = headers,
-            body = requestBody,
-            cache = CacheControl.FORCE_NETWORK,
-        )
 
-        val responsePair = try {
-            client.newCall(request).await().use { response ->
-                response.code to response.body.string()
+        var statusCode = 0
+        var responseBody = ""
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            val request = POST(
+                url = endpointUrl,
+                headers = headers,
+                body = encodedBody.toRequestBody(jsonMime),
+                cache = CacheControl.FORCE_NETWORK,
+            )
+
+            val responsePair = try {
+                client.newCall(request).await().use { response ->
+                    response.code to response.body.string()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (attempt < MAX_TRANSIENT_RETRIES) {
+                    debugLogger?.warn(STAGE) {
+                        "Transient network error (${e.javaClass.simpleName}: ${e.message}); " +
+                            "retrying once after ${TRANSIENT_NETWORK_RETRY_DELAY_MS}ms"
+                    }
+                    delay(TRANSIENT_NETWORK_RETRY_DELAY_MS.milliseconds)
+                    continue
+                }
+                val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+                debugLogger?.error(STAGE) {
+                    "Network error after ${elapsedMs}ms: ${e.javaClass.simpleName} ${e.message}"
+                }
+                return TranslationBatchResult.Failure(
+                    TranslationFailure.NetworkError(
+                        message = e.message?.takeIf { it.isNotBlank() } ?: "Network request failed",
+                        cause = e,
+                    ),
+                )
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
+                debugLogger?.error(STAGE) { "Unexpected error after ${elapsedMs}ms: ${e.javaClass.simpleName}" }
+                return TranslationBatchResult.Failure(
+                    TranslationFailure.Unknown(
+                        message = e.message?.takeIf { it.isNotBlank() } ?: "Unexpected translation failure",
+                        cause = e,
+                    ),
+                )
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: IOException) {
-            currentCoroutineContext().ensureActive()
-            val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
-            debugLogger?.error(STAGE) { "Network error after ${elapsedMs}ms: ${e.javaClass.simpleName} ${e.message}" }
-            return TranslationBatchResult.Failure(
-                TranslationFailure.NetworkError(
-                    message = e.message?.takeIf { it.isNotBlank() } ?: "Network request failed",
-                    cause = e,
-                ),
-            )
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
-            debugLogger?.error(STAGE) { "Unexpected error after ${elapsedMs}ms: ${e.javaClass.simpleName}" }
-            return TranslationBatchResult.Failure(
-                TranslationFailure.Unknown(
-                    message = e.message?.takeIf { it.isNotBlank() } ?: "Unexpected translation failure",
-                    cause = e,
-                ),
-            )
-        }
 
-        val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
-        val (statusCode, responseBody) = responsePair
-        if (statusCode !in 200..299) {
+            statusCode = responsePair.first
+            responseBody = responsePair.second
+            if (statusCode in 200..299) {
+                break
+            }
+
+            val retryDelayMs = if (attempt < MAX_TRANSIENT_RETRIES) {
+                when (statusCode) {
+                    429 -> RATE_LIMIT_RETRY_DELAY_MS
+                    502, 503, 504 -> TRANSIENT_NETWORK_RETRY_DELAY_MS
+                    else -> null
+                }
+            } else {
+                null
+            }
+            if (retryDelayMs != null) {
+                debugLogger?.warn(STAGE) {
+                    "Transient HTTP $statusCode on attempt ${attempt + 1}; retrying once after ${retryDelayMs}ms"
+                }
+                delay(retryDelayMs.milliseconds)
+                continue
+            }
+
+            val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
             val classified = classifyHttpError(statusCode, responseBody)
             debugLogger?.warn(STAGE) {
                 "HTTP $statusCode in ${elapsedMs}ms -> ${classified.javaClass.simpleName}: ${classified.message}"
             }
             return TranslationBatchResult.Failure(classified)
         }
+
+        val elapsedMs = requestStart.elapsedNow().inWholeMilliseconds
 
         return parseCompletionResponse(
             responseBody = responseBody,
@@ -613,9 +652,23 @@ class OpenAiCompatibleTranslator(
         val detail = extractApiErrorMessage(body)
         return when {
             statusCode == 401 || statusCode == 403 ->
-                TranslationFailure.AuthError(detail ?: "Authentication failed (HTTP $statusCode)")
+                TranslationFailure.AuthError(
+                    message = detail ?: "Invalid or unauthorized API key (HTTP $statusCode)",
+                )
+            statusCode == 402 ->
+                TranslationFailure.Unknown(
+                    message = detail ?: "Insufficient API account balance (HTTP 402)",
+                    statusCode = 402,
+                )
+            statusCode == 404 ->
+                TranslationFailure.Unknown(
+                    message = detail ?: "Model or API endpoint not found (HTTP 404)",
+                    statusCode = 404,
+                )
             statusCode == 429 ->
-                TranslationFailure.RateLimited(detail ?: "Rate limit exceeded (HTTP 429)")
+                TranslationFailure.RateLimited(
+                    message = detail ?: "API rate limit exceeded, please retry shortly (HTTP 429)",
+                )
             (statusCode == 400 || statusCode == 422 || statusCode == 451) && isContentFilterIndicator(body) ->
                 TranslationFailure.ContentFiltered(detail ?: "Request blocked by provider content filter")
             statusCode in 500..599 ->
@@ -873,6 +926,9 @@ class OpenAiCompatibleTranslator(
         const val MAX_EXTRACTED_GLOSSARY_TERMS = 20
         private const val MAX_DESCRIPTION_CHARS = 1_200
         private const val MAX_GLOSSARY_SAMPLE_LINES = 30
+        private const val MAX_TRANSIENT_RETRIES = 1
+        internal const val TRANSIENT_NETWORK_RETRY_DELAY_MS = 600L
+        internal const val RATE_LIMIT_RETRY_DELAY_MS = 1_200L
 
         fun mergeExtractedGlossaryIntoRaw(
             existingRaw: String,

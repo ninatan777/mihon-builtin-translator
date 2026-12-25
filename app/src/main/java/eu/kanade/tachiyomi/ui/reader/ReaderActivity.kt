@@ -16,8 +16,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -56,7 +62,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -76,10 +81,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -95,6 +101,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.getSystemService
@@ -167,6 +174,7 @@ import mihon.feature.translation.data.debug.TranslationLogLevel
 import mihon.feature.translation.domain.model.TranslationStatus
 import mihon.feature.translation.ui.formatStatusPillError
 import mihon.feature.translation.ui.formatStatusPillUnavailable
+import mihon.feature.translation.ui.requiresTranslationSetup
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.DeleteSweep
@@ -361,10 +369,11 @@ class ReaderActivity : BaseActivity() {
                         currentPage = state.currentPage,
                         menuVisible = state.menuVisible,
                         onClick = {
-                            if (state.currentPageHasTranslation) {
-                                viewModel.toggleShowOriginalForCurrentPage()
-                            } else if (state.currentPageTranslationStatus is TranslationStatus.Error) {
-                                viewModel.retranslateCurrentPage()
+                            val pillStatus = state.currentPageTranslationStatus
+                            when {
+                                pillStatus.requiresTranslationSetup() -> openTranslationSettings()
+                                state.currentPageHasTranslation -> viewModel.toggleShowOriginalForCurrentPage()
+                                pillStatus is TranslationStatus.Error -> viewModel.retranslateCurrentPage()
                             }
                         },
                         modifier = Modifier
@@ -954,6 +963,15 @@ class ReaderActivity : BaseActivity() {
         }
     }
 
+    private fun openTranslationSettings() {
+        startActivity(
+            Intent(this, MainActivity::class.java).apply {
+                action = MainActivity.INTENT_OPEN_TRANSLATION_SETTINGS
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+        )
+    }
+
     private fun openChapterInWebView() {
         val manga = viewModel.manga ?: return
         val source = viewModel.getSource() ?: return
@@ -1268,7 +1286,9 @@ private fun ReaderTranslationStatusPill(
         is TranslationStatus.Error -> MaterialTheme.colorScheme.onErrorContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    val clickable = hasTranslatedImage || status is TranslationStatus.Error
+    val clickable = hasTranslatedImage ||
+        status is TranslationStatus.Error ||
+        status.requiresTranslationSetup()
 
     AnimatedVisibility(
         visible = visible && label.isNotEmpty(),
@@ -1286,40 +1306,98 @@ private fun ReaderTranslationStatusPill(
             Column(
                 modifier = Modifier
                     .width(IntrinsicSize.Max)
+                    .widthIn(min = 72.dp, max = 156.dp)
                     .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (showProgressBar) {
-                    val progressModifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.5.dp)
-                        .clip(RoundedCornerShape(2.dp))
                     val indicatorColor = if (status is TranslationStatus.Unavailable) {
                         MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
                     } else {
                         MaterialTheme.colorScheme.primary
                     }
                     val trackColor = contentColor.copy(alpha = 0.16f)
-                    val explicitProgress = status.progress
-                    if (explicitProgress != null) {
-                        LinearProgressIndicator(
-                            progress = { explicitProgress.coerceIn(0f, 1f) },
-                            modifier = progressModifier,
-                            color = indicatorColor,
-                            trackColor = trackColor,
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = progressModifier,
-                            color = indicatorColor,
-                            trackColor = trackColor,
-                        )
-                    }
+                    CompactPillProgressBar(
+                        progress = status.progress,
+                        indicatorColor = indicatorColor,
+                        trackColor = trackColor,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.5.dp),
+                    )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactPillProgressBar(
+    progress: Float?,
+    indicatorColor: Color,
+    trackColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val indeterminatePhase = if (progress == null) {
+        val transition = rememberInfiniteTransition(
+            label = "pillProgress",
+        )
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = 1150,
+                    easing = FastOutSlowInEasing,
+                ),
+            ),
+            label = "pillIndeterminatePhase",
+        ).value
+    } else {
+        0f
+    }
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val radius = CornerRadius(h * 0.5f, h * 0.5f)
+        drawRoundRect(
+            color = trackColor,
+            cornerRadius = radius,
+        )
+
+        if (progress != null) {
+            val clamped = progress.coerceIn(0f, 1f)
+            val barW = (w * clamped).coerceAtLeast(if (clamped > 0f) h else 0f)
+            if (barW > 0f) {
+                drawRoundRect(
+                    color = indicatorColor,
+                    size = Size(barW, h),
+                    cornerRadius = radius,
+                )
+            }
+        } else {
+            val segmentFraction = 0.40f
+            val travel = 1f + segmentFraction
+            val startFrac = indeterminatePhase * travel - segmentFraction
+            val endFrac = startFrac + segmentFraction
+            val segLeft = (w * startFrac).coerceIn(0f, w)
+            val segRight = (w * endFrac).coerceIn(0f, w)
+            val segW = segRight - segLeft
+            if (segW > 0.5f) {
+                drawRoundRect(
+                    color = indicatorColor,
+                    topLeft = Offset(segLeft, 0f),
+                    size = Size(segW, h),
+                    cornerRadius = radius,
+                )
             }
         }
     }
@@ -1567,6 +1645,16 @@ private fun formatGlossaryExtractError(context: Context, error: Throwable): Stri
             context.stringResource(MR.strings.translation_error_network)
         is mihon.feature.translation.domain.model.TranslationFailure.ParseError ->
             context.stringResource(MR.strings.translation_error_parse)
+        is mihon.feature.translation.domain.model.TranslationFailure.Unknown -> when (error.statusCode) {
+            402 -> context.stringResource(MR.strings.translation_error_insufficient_balance)
+            404 -> context.stringResource(MR.strings.translation_error_model_or_url_not_found)
+            else -> if (error.isInvalidBaseUrl) {
+                context.stringResource(MR.strings.pref_translation_cloud_base_url_invalid)
+            } else {
+                error.message.takeIf { it.isNotBlank() }
+                    ?: context.stringResource(MR.strings.translation_error_unknown)
+            }
+        }
         else -> error.message?.takeIf { it.isNotBlank() }
             ?: context.stringResource(MR.strings.translation_error_unknown)
     }

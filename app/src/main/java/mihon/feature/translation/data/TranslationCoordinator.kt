@@ -10,11 +10,14 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -43,6 +46,7 @@ import tachiyomi.core.common.util.system.logcat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 @SingleIn(AppScope::class)
@@ -59,6 +63,9 @@ class TranslationCoordinator(
     private val encodeBitmap: (Bitmap) -> ByteArray = ::defaultEncodeBitmap,
     private val clock: () -> Long = System::currentTimeMillis,
     private val debugLogger: TranslationDebugLogger? = null,
+    private val isLowRamDevice: () -> Boolean = ::defaultIsLowRam,
+    private val idleVisionUnloadDelayMs: Long = DEFAULT_IDLE_VISION_UNLOAD_MS,
+    private val maxSpeculativeImagePixels: Long = MAX_SPECULATIVE_IMAGE_PIXELS,
 ) {
 
     private val coordinatorScope = CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + dispatcher)
@@ -73,6 +80,8 @@ class TranslationCoordinator(
     private var activeMangaId: Long? = null
 
     private var activeChapterSnapshot: ActiveChapterSnapshot? = null
+    private var idleVisionUnloadJob: Job? = null
+    private val activeDirectTranslations = AtomicInteger(0)
 
     private val queueMutex = Mutex()
     private val pendingQueue = LinkedHashMap<PageKey, QueuedRequest>()
@@ -80,6 +89,14 @@ class TranslationCoordinator(
     private var activeRequestToken: Long = 0L
     private var activeJob: Job? = null
     private var workerJob: Job? = null
+    private var inFlightSpeculativeOcr: InFlightSpeculativeOcr? = null
+
+    private val preparedOcrLock = Any()
+    private val preparedOcrCache = object : LinkedHashMap<PreparedOcrKey, PreparedOcrEntry>(8, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<PreparedOcrKey, PreparedOcrEntry>?,
+        ): Boolean = size > MAX_PREPARED_OCR_ENTRIES
+    }
 
     private val chapterDialogueHistory = ConcurrentHashMap<PageKey, List<String>>()
 
@@ -130,11 +147,41 @@ class TranslationCoordinator(
         val baseEndIndex: Int,
     )
 
+    private data class PreparedOcrKey(
+        val imageHash: String,
+        val configFingerprint: String,
+    )
+
+    private enum class EmptyVisionReason {
+        NONE,
+        DETECTOR_ZERO_BLOCKS,
+        OCR_ALL_BLANK,
+        POST_OCR_FILTERED,
+        ALREADY_CHINESE,
+    }
+
+    private data class PreparedOcrEntry(
+        val recognizedBlocks: List<TextBlock>,
+        val emptyReason: EmptyVisionReason = EmptyVisionReason.NONE,
+    ) {
+        val emptyMetaEngineTag: String
+            get() = if (emptyReason == EmptyVisionReason.ALREADY_CHINESE) SKIP_CHINESE_ENGINE_TAG else "none"
+    }
+
+    private data class InFlightSpeculativeOcr(
+        val sessionToken: Long,
+        val pageKey: PageKey,
+        val cacheKey: PreparedOcrKey,
+        val deferred: Deferred<PreparedOcrEntry?>,
+    )
+
     @IgnorableReturnValue
     fun beginMangaSession(mangaId: Long): Long {
         val previousMangaId: Long?
         val newToken: Long
         synchronized(sessionLock) {
+            idleVisionUnloadJob?.cancel()
+            idleVisionUnloadJob = null
             previousMangaId = activeMangaId
             newToken = nextSessionToken++
             activeSessionToken = newToken
@@ -142,11 +189,24 @@ class TranslationCoordinator(
             activeChapterSnapshot = null
             chapterDialogueHistory.clear()
         }
+        clearPreparedOcrCache()
         debugLogger?.info(STAGE) {
             "Began manga session token=$newToken mangaId=$mangaId (prevMangaId=${previousMangaId ?: UNKNOWN_MANGA_ID})"
         }
         coordinatorScope.launch {
             purgeStaleQueueLocked(validToken = newToken)
+            if (isTranslationPotentiallyEnabled(mangaId) && textDetector.isAvailable && ocrEngine.isAvailable) {
+                launch {
+                    try {
+                        textDetector.warmUp()
+                        ocrEngine.warmUp()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        debugLogger?.warn(STAGE) { "ONNX async warmup failed: ${e.message}" }
+                    }
+                }
+            }
             if (
                 mangaId > 0L &&
                 preferences.cacheAutoCleanPolicy.get() == TranslationCacheAutoCleanPolicy.ON_SWITCH_MANGA_CLEAN_OTHERS
@@ -181,6 +241,10 @@ class TranslationCoordinator(
                 newTokenAfterEnd = activeSessionToken
             }
             reopenedSameManga = !wasActiveSession && activeMangaId == mangaId
+        }
+        if (wasActiveSession) {
+            clearPreparedOcrCache()
+            scheduleIdleVisionUnloadIfInactive()
         }
         debugLogger?.info(STAGE) {
             "Ended manga session token=$sessionToken mangaId=$mangaId wasActive=$wasActiveSession"
@@ -217,6 +281,7 @@ class TranslationCoordinator(
             }
         }
         if (!isCurrent) return
+        clearPreparedOcrCache()
         debugLogger?.debug(STAGE) { "Cancelling active work for session token=$sessionToken" }
         coordinatorScope.launch {
             queueMutex.withLock {
@@ -225,6 +290,7 @@ class TranslationCoordinator(
                     resetIfInFlight(request.page)
                 }
                 pendingQueue.clear()
+                cancelSpeculativePrefetchLocked()
                 activeJob?.cancel()
                 activeJob = null
                 activeKey = null
@@ -367,6 +433,7 @@ class TranslationCoordinator(
             chapterDialogueHistory.clear()
             token
         }
+        clearPreparedOcrCache()
         debugLogger?.debug(STAGE) { "Cancelling all queued/active translation jobs (newToken=$bumpedToken)" }
         coordinatorScope.launch {
             purgeStaleQueueLocked(validToken = bumpedToken)
@@ -383,20 +450,42 @@ class TranslationCoordinator(
         mangaTitle: String?,
         priorContext: List<String> = emptyList(),
     ): DirectPageTranslationOutcome = withContext(dispatcher) {
+        activeDirectTranslations.incrementAndGet()
+        cancelIdleVisionUnload()
+        try {
+            translatePageDirectInternal(
+                page = page,
+                mangaId = mangaId,
+                mangaTitle = mangaTitle,
+                priorContext = priorContext,
+            )
+        } finally {
+            if (activeDirectTranslations.decrementAndGet() == 0) {
+                scheduleIdleVisionUnloadIfInactive()
+            }
+        }
+    }
+
+    private suspend fun translatePageDirectInternal(
+        page: ReaderPage,
+        mangaId: Long,
+        mangaTitle: String?,
+        priorContext: List<String>,
+    ): DirectPageTranslationOutcome {
         currentCoroutineContext().ensureActive()
         val streamFn = page.stream
-            ?: return@withContext DirectPageTranslationOutcome.Failed("Page image stream unavailable")
+            ?: return DirectPageTranslationOutcome.Failed("Page image stream unavailable")
         val originalBytes = try {
             streamFn().use { it.readBytes() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return@withContext DirectPageTranslationOutcome.Failed(
+            return DirectPageTranslationOutcome.Failed(
                 e.message ?: "Failed reading page image bytes",
             )
         }
         if (originalBytes.isEmpty()) {
-            return@withContext DirectPageTranslationOutcome.Failed("Empty page image bytes")
+            return DirectPageTranslationOutcome.Failed("Empty page image bytes")
         }
 
         val imageHash = originalBytes.toByteString().sha256().hex()
@@ -424,7 +513,7 @@ class TranslationCoordinator(
             debugLogger?.info(STAGE, pageNumber = page.number) {
                 "Pretranslate rendered cache hit hash=${imageHash.take(10)}"
             }
-            return@withContext DirectPageTranslationOutcome.Translated(
+            return DirectPageTranslationOutcome.Translated(
                 engineUsed = cachedMeta?.engineUsed ?: "Cached",
                 isLocalFallback = cachedMeta?.isLocalFallback ?: false,
                 dialogueLines = lines,
@@ -438,10 +527,10 @@ class TranslationCoordinator(
             val renderableBlocks = filterBlocksForSfxMode(cachedMeta.blocks, sfxMode)
                 .filter { it.translatedText.isNotBlank() }
             if (renderableBlocks.isEmpty()) {
-                return@withContext DirectPageTranslationOutcome.NoText(fromCache = true)
+                return DirectPageTranslationOutcome.NoText(fromCache = true)
             }
             val originalBitmap = decodeBitmap(originalBytes)
-                ?: return@withContext DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
+                ?: return DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
             renderAndCacheDirect(
                 originalBitmap = originalBitmap,
                 blocks = cachedMeta.blocks,
@@ -452,7 +541,7 @@ class TranslationCoordinator(
                 renderFingerprint = renderFingerprint,
                 mangaId = mangaId,
             )
-            return@withContext DirectPageTranslationOutcome.Translated(
+            return DirectPageTranslationOutcome.Translated(
                 engineUsed = cachedMeta.engineUsed,
                 isLocalFallback = cachedMeta.isLocalFallback,
                 dialogueLines = lines,
@@ -461,119 +550,85 @@ class TranslationCoordinator(
         }
 
         if (!textDetector.isAvailable || !ocrEngine.isAvailable) {
-            return@withContext DirectPageTranslationOutcome.Unavailable(OCR_MODELS_PENDING_REASON)
+            return DirectPageTranslationOutcome.Unavailable(OCR_MODELS_PENDING_REASON)
         }
 
-        val originalBitmap = decodeBitmap(originalBytes)
-            ?: return@withContext DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
-        var bitmapReleased = false
-        try {
-            currentCoroutineContext().ensureActive()
-            val detectedBlocks = textDetector.detect(originalBitmap)
-            if (detectedBlocks.isEmpty()) {
-                cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
-                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
-            }
+        val visionEntry = runVisionForBlocks(
+            originalBytes = originalBytes,
+            sfxMode = sfxMode,
+            bypassChineseSkip = false,
+            pageNumber = page.number,
+        ) ?: return DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
 
-            currentCoroutineContext().ensureActive()
-            val rawRecognizedBlocks = ocrEngine.recognize(
-                bitmap = originalBitmap,
-                blocks = detectedBlocks,
-            ).filter { it.originalText.isNotBlank() }
-            if (rawRecognizedBlocks.isEmpty()) {
-                cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
-                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
-            }
-
-            val sfxFilteredBlocks = filterTranslatableBlocksAfterOcr(
-                rawRecognizedBlocks = rawRecognizedBlocks,
-                pageWidth = originalBitmap.width,
-                pageHeight = originalBitmap.height,
-                sfxMode = sfxMode,
-                pageNumber = page.number,
+        if (visionEntry.recognizedBlocks.isEmpty()) {
+            cacheEmptyNoTextMeta(
+                imageHash = imageHash,
+                configFingerprint = configFingerprint,
+                mangaId = mangaId,
+                engineUsed = visionEntry.emptyMetaEngineTag,
             )
-            if (sfxFilteredBlocks.isEmpty()) {
-                cacheEmptyNoTextMeta(imageHash, configFingerprint, mangaId)
-                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
-            }
+            return DirectPageTranslationOutcome.NoText(fromCache = false)
+        }
+        val recognizedBlocks = visionEntry.recognizedBlocks
 
-            val recognizedBlocks = filterAlreadyChineseContent(
-                blocks = sfxFilteredBlocks,
-                bypassChineseSkip = false,
-                pageNumber = page.number,
-            )
-            if (recognizedBlocks.isEmpty()) {
-                cacheEmptyNoTextMeta(
+        currentCoroutineContext().ensureActive()
+        val context = preferences.buildContext(
+            mangaTitle = mangaTitle,
+            mangaId = mangaId,
+            previousPagesContext = priorContext,
+        )
+        return when (val batchResult = textTranslator.translatePage(recognizedBlocks, context)) {
+            is TranslationBatchResult.Failure -> {
+                when (val error = batchResult.error) {
+                    is TranslationFailure.LocalModelUnavailable ->
+                        DirectPageTranslationOutcome.Unavailable(error.message)
+                    else -> DirectPageTranslationOutcome.Failed(error.message)
+                }
+            }
+            is TranslationBatchResult.Success -> {
+                val translatedBlocks = batchResult.applyTo(recognizedBlocks)
+                val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
+                    .filter { it.translatedText.isNotBlank() }
+                val meta = PageTranslationMeta(
+                    imageHash = imageHash,
+                    blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
+                    engineUsed = batchResult.engineUsed,
+                    translatedAtEpochMs = clock(),
+                    isLocalFallback = batchResult.isLocalFallback,
+                )
+                withContext(NonCancellable) {
+                    cache.putMeta(imageHash, configFingerprint, meta, mangaId = mangaId)
+                    preferences.recordTranslationUsage(
+                        isLocalFallback = batchResult.isLocalFallback,
+                        promptTokens = batchResult.promptTokens,
+                        completionTokens = batchResult.completionTokens,
+                    )
+                }
+                currentCoroutineContext().ensureActive()
+                if (renderableBlocks.isEmpty()) {
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "Translator returned all blank translations -> NoText (untouched original)"
+                    }
+                    return DirectPageTranslationOutcome.NoText(fromCache = false)
+                }
+                val renderBitmap = decodeBitmap(originalBytes)
+                    ?: return DirectPageTranslationOutcome.Failed("Failed to decode page bitmap")
+                renderAndCacheDirect(
+                    originalBitmap = renderBitmap,
+                    blocks = translatedBlocks,
+                    fontScale = fontScale,
+                    sfxMode = sfxMode,
                     imageHash = imageHash,
                     configFingerprint = configFingerprint,
+                    renderFingerprint = renderFingerprint,
                     mangaId = mangaId,
-                    engineUsed = SKIP_CHINESE_ENGINE_TAG,
                 )
-                return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
-            }
-
-            currentCoroutineContext().ensureActive()
-            val context = preferences.buildContext(
-                mangaTitle = mangaTitle,
-                mangaId = mangaId,
-                previousPagesContext = priorContext,
-            )
-            return@withContext when (val batchResult = textTranslator.translatePage(recognizedBlocks, context)) {
-                is TranslationBatchResult.Failure -> {
-                    when (val error = batchResult.error) {
-                        is TranslationFailure.LocalModelUnavailable ->
-                            DirectPageTranslationOutcome.Unavailable(error.message)
-                        else -> DirectPageTranslationOutcome.Failed(error.message)
-                    }
-                }
-                is TranslationBatchResult.Success -> {
-                    val translatedBlocks = batchResult.applyTo(recognizedBlocks)
-                    val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
-                        .filter { it.translatedText.isNotBlank() }
-                    val meta = PageTranslationMeta(
-                        imageHash = imageHash,
-                        blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
-                        engineUsed = batchResult.engineUsed,
-                        translatedAtEpochMs = clock(),
-                        isLocalFallback = batchResult.isLocalFallback,
-                    )
-                    withContext(NonCancellable) {
-                        cache.putMeta(imageHash, configFingerprint, meta, mangaId = mangaId)
-                        preferences.recordTranslationUsage(
-                            isLocalFallback = batchResult.isLocalFallback,
-                            promptTokens = batchResult.promptTokens,
-                            completionTokens = batchResult.completionTokens,
-                        )
-                    }
-                    currentCoroutineContext().ensureActive()
-                    if (renderableBlocks.isEmpty()) {
-                        debugLogger?.info(STAGE, pageNumber = page.number) {
-                            "Translator returned all blank translations -> NoText (untouched original)"
-                        }
-                        return@withContext DirectPageTranslationOutcome.NoText(fromCache = false)
-                    }
-                    bitmapReleased = true
-                    renderAndCacheDirect(
-                        originalBitmap = originalBitmap,
-                        blocks = translatedBlocks,
-                        fontScale = fontScale,
-                        sfxMode = sfxMode,
-                        imageHash = imageHash,
-                        configFingerprint = configFingerprint,
-                        renderFingerprint = renderFingerprint,
-                        mangaId = mangaId,
-                    )
-                    DirectPageTranslationOutcome.Translated(
-                        engineUsed = batchResult.engineUsed,
-                        isLocalFallback = batchResult.isLocalFallback,
-                        dialogueLines = extractDialogueHistoryLines(translatedBlocks),
-                        fromCache = false,
-                    )
-                }
-            }
-        } finally {
-            if (!bitmapReleased) {
-                originalBitmap.recycle()
+                DirectPageTranslationOutcome.Translated(
+                    engineUsed = batchResult.engineUsed,
+                    isLocalFallback = batchResult.isLocalFallback,
+                    dialogueLines = extractDialogueHistoryLines(translatedBlocks),
+                    fromCache = false,
+                )
             }
         }
     }
@@ -582,6 +637,8 @@ class TranslationCoordinator(
         var switchedFromOtherManga = false
         val resolvedToken: Long
         synchronized(sessionLock) {
+            idleVisionUnloadJob?.cancel()
+            idleVisionUnloadJob = null
             if (mangaId != null && mangaId > 0L && activeMangaId != mangaId) {
                 switchedFromOtherManga = activeMangaId != null
                 resolvedToken = nextSessionToken++
@@ -600,6 +657,7 @@ class TranslationCoordinator(
             }
         }
         if (switchedFromOtherManga && mangaId != null) {
+            clearPreparedOcrCache()
             debugLogger?.info(STAGE) {
                 "Detected manga switch in coordinator -> newSessionToken=$resolvedToken mangaId=$mangaId"
             }
@@ -633,6 +691,10 @@ class TranslationCoordinator(
             for (key in staleKeys) {
                 val removed = pendingQueue.remove(key)
                 resetIfInFlight(removed?.page)
+            }
+            val speculative = inFlightSpeculativeOcr
+            if (speculative != null && speculative.sessionToken != validToken) {
+                cancelSpeculativePrefetchLocked()
             }
             if (activeJob != null && activeRequestToken != validToken) {
                 activeJob?.cancel()
@@ -770,6 +832,14 @@ class TranslationCoordinator(
             (activeKey !in plan.windowKeys || activeRequestToken != sessionToken)
         ) {
             activeJob?.cancel()
+        }
+        val speculative = inFlightSpeculativeOcr
+        if (
+            cancelActiveOutsideWindow &&
+            speculative != null &&
+            (speculative.pageKey !in plan.windowKeys || speculative.sessionToken != sessionToken)
+        ) {
+            cancelSpeculativePrefetchLocked()
         }
 
         for (request in plan.targetRequests) {
@@ -1045,231 +1115,492 @@ class TranslationCoordinator(
             return@withContext
         }
 
-        debugLogger?.debug(STAGE, pageNumber = page.number) { "Detecting text (hash=${imageHash.take(10)})" }
-        page.translationStateFlow.value = TranslationStatus.Detecting()
-        val originalBitmap = decodeBitmap(originalBytes) ?: run {
-            page.translationStateFlow.value = TranslationStatus.Error("Failed to decode page bitmap")
-            return@withContext
+        val preparedKey = PreparedOcrKey(imageHash = imageHash, configFingerprint = configFingerprint)
+        val prefetchedEntry = if (!request.bypassCache) {
+            consumeOrAwaitPreparedOcr(
+                sessionToken = request.sessionToken,
+                cacheKey = preparedKey,
+                page = page,
+            )
+        } else {
+            removePreparedOcrEntry(preparedKey)
+            null
         }
 
-        var bitmapReleased = false
-        try {
-            val detectedBlocks = textDetector.detect(originalBitmap)
-            if (!isSessionActive(request.sessionToken)) {
-                resetIfInFlight(page)
-                return@withContext
+        val visionEntry: PreparedOcrEntry
+        if (prefetchedEntry != null) {
+            debugLogger?.info(STAGE, pageNumber = page.number) {
+                "Speculative OCR prefetch hit (blocks=${prefetchedEntry.recognizedBlocks.size})"
             }
-            if (detectedBlocks.isEmpty()) {
-                debugLogger?.info(STAGE, pageNumber = page.number) { "Detector returned 0 blocks -> NoText" }
-                cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
-                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
-                return@withContext
-            }
-
-            val rawRecognizedBlocks = ocrEngine.recognize(
-                bitmap = originalBitmap,
-                blocks = detectedBlocks,
-                onProgress = { progress ->
+            visionEntry = prefetchedEntry
+        } else {
+            debugLogger?.debug(STAGE, pageNumber = page.number) { "Detecting text (hash=${imageHash.take(10)})" }
+            page.translationStateFlow.value = TranslationStatus.Detecting()
+            val freshVision = runVisionForBlocks(
+                originalBytes = originalBytes,
+                sfxMode = sfxMode,
+                bypassChineseSkip = request.bypassCache,
+                pageNumber = page.number,
+                onOcrProgress = { progress ->
                     if (isSessionActive(request.sessionToken)) {
                         page.translationStateFlow.value = TranslationStatus.Detecting(progress = progress)
                     }
                 },
-            ).filter { it.originalText.isNotBlank() }
-            if (!isSessionActive(request.sessionToken)) {
-                resetIfInFlight(page)
+            )
+            if (freshVision == null) {
+                page.translationStateFlow.value = TranslationStatus.Error("Failed to decode page bitmap")
                 return@withContext
             }
+            visionEntry = freshVision
+        }
+
+        if (!isSessionActive(request.sessionToken)) {
+            resetIfInFlight(page)
+            return@withContext
+        }
+        if (visionEntry.recognizedBlocks.isEmpty()) {
+            when (visionEntry.emptyReason) {
+                EmptyVisionReason.DETECTOR_ZERO_BLOCKS ->
+                    debugLogger?.info(STAGE, pageNumber = page.number) { "Detector returned 0 blocks -> NoText" }
+                EmptyVisionReason.OCR_ALL_BLANK ->
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "OCR returned 0 non-blank blocks -> NoText"
+                    }
+                EmptyVisionReason.POST_OCR_FILTERED ->
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "0 translatable blocks remain after post-OCR filters (sfxMode=$sfxMode) -> NoText"
+                    }
+                EmptyVisionReason.ALREADY_CHINESE,
+                EmptyVisionReason.NONE,
+                -> Unit
+            }
+            cacheEmptyNoTextMeta(
+                imageHash = imageHash,
+                configFingerprint = configFingerprint,
+                mangaId = request.mangaId,
+                engineUsed = visionEntry.emptyMetaEngineTag,
+            )
+            markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
+            return@withContext
+        }
+        val recognizedBlocks = visionEntry.recognizedBlocks
+
+        val effectiveMode = if (request.forceLocal) {
+            TranslationEngineMode.LOCAL_ONLY
+        } else {
+            preferences.engineMode.get()
+        }
+        val isLocalRequest = effectiveMode == TranslationEngineMode.LOCAL_ONLY
+        val activeLabel = if (isLocalRequest) {
+            LOCAL_ENGINE_LABEL
+        } else {
+            preferences.cloudModel.get().trim().ifEmpty { TranslationPreferences.DEFAULT_CLOUD_MODEL }
+        }
+        page.translationStateFlow.value = TranslationStatus.Translating(
+            engineLabel = activeLabel,
+            isLocalFallback = isLocalRequest,
+        )
+
+        val priorContext = collectPreviousPagesContext(request.key, request.sessionToken)
+        val context = preferences.buildContext(
+            mangaTitle = request.mangaTitle,
+            mangaId = request.mangaId,
+            previousPagesContext = priorContext,
+        )
+
+        if (!isLocalRequest) {
+            launchSpeculativeVisionPrefetchIfEligible(sessionToken = request.sessionToken)
+        }
+
+        val batchResult = if (request.forceLocal && textTranslator is FallbackTranslator) {
+            textTranslator.translatePage(
+                blocks = recognizedBlocks,
+                context = context,
+                modeOverride = TranslationEngineMode.LOCAL_ONLY,
+            )
+        } else {
+            textTranslator.translatePage(
+                blocks = recognizedBlocks,
+                context = context,
+            )
+        }
+
+        when (batchResult) {
+            is TranslationBatchResult.Failure -> {
+                currentCoroutineContext().ensureActive()
+                if (!isSessionActive(request.sessionToken)) {
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "Discarded stale session translation failure token=${request.sessionToken} " +
+                            "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
+                    }
+                    resetIfInFlight(page)
+                    return@withContext
+                }
+                debugLogger?.warn(STAGE, pageNumber = page.number) {
+                    "Translation failed: ${batchResult.error.javaClass.simpleName} (${batchResult.error.message})"
+                }
+                when (val error = batchResult.error) {
+                    is TranslationFailure.LocalModelUnavailable -> {
+                        page.translationStateFlow.value = TranslationStatus.Unavailable(
+                            reason = error.message,
+                            kind = TranslationStatus.UnavailableReason.LOCAL_MODEL_PENDING,
+                        )
+                    }
+                    is TranslationFailure.ContentFiltered -> {
+                        page.translationStateFlow.value = TranslationStatus.Error(
+                            message = error.message,
+                            isContentFiltered = true,
+                            failure = error,
+                        )
+                    }
+                    else -> {
+                        page.translationStateFlow.value = TranslationStatus.Error(
+                            message = error.message,
+                            isContentFiltered = false,
+                            failure = error,
+                        )
+                    }
+                }
+            }
+            is TranslationBatchResult.Success -> {
+                val translatedBlocks = batchResult.applyTo(recognizedBlocks)
+                val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
+                    .filter { it.translatedText.isNotBlank() }
+                val meta = PageTranslationMeta(
+                    imageHash = imageHash,
+                    blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
+                    engineUsed = batchResult.engineUsed,
+                    translatedAtEpochMs = clock(),
+                    isLocalFallback = batchResult.isLocalFallback,
+                )
+                val allowMetaPersist = isSessionActive(request.sessionToken) ||
+                    preferences.cacheAutoCleanPolicy.get() ==
+                    TranslationCacheAutoCleanPolicy.SIZE_LIMIT_ONLY ||
+                    (request.mangaId != null && preferences.isCacheProtected(request.mangaId))
+                if (allowMetaPersist) {
+                    withContext(NonCancellable) {
+                        cache.putMeta(imageHash, configFingerprint, meta, mangaId = request.mangaId)
+                        preferences.recordTranslationUsage(
+                            isLocalFallback = batchResult.isLocalFallback,
+                            promptTokens = batchResult.promptTokens,
+                            completionTokens = batchResult.completionTokens,
+                        )
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (!isSessionActive(request.sessionToken)) {
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "Discarded stale session translation result token=${request.sessionToken} " +
+                            "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
+                    }
+                    resetIfInFlight(page)
+                    return@withContext
+                }
+                if (renderableBlocks.isEmpty()) {
+                    debugLogger?.info(STAGE, pageNumber = page.number) {
+                        "Translator returned all blank translations -> NoText (untouched original)"
+                    }
+                    markPageNoTextAndExtendPreload(
+                        page = page,
+                        sessionToken = request.sessionToken,
+                        bumpRevision = true,
+                    )
+                    return@withContext
+                }
+                recordDialogueHistory(request.key, request.sessionToken, translatedBlocks)
+
+                page.translationStateFlow.value = TranslationStatus.Rendering
+                val renderBitmap = decodeBitmap(originalBytes) ?: run {
+                    page.translationStateFlow.value = TranslationStatus.Error("Failed to decode page bitmap")
+                    return@withContext
+                }
+                val renderedFile = renderAndCache(
+                    originalBitmap = renderBitmap,
+                    blocks = translatedBlocks,
+                    fontScale = fontScale,
+                    sfxMode = sfxMode,
+                    imageHash = imageHash,
+                    configFingerprint = configFingerprint,
+                    renderFingerprint = renderFingerprint,
+                    mangaId = request.mangaId,
+                    sessionToken = request.sessionToken,
+                ) ?: run {
+                    resetIfInFlight(page)
+                    return@withContext
+                }
+                installRenderedFile(
+                    page = page,
+                    sessionToken = request.sessionToken,
+                    file = renderedFile,
+                    engineUsed = batchResult.engineUsed,
+                    isLocalFallback = batchResult.isLocalFallback,
+                )
+                debugLogger?.info(STAGE, pageNumber = page.number) {
+                    "Page ready engine=${batchResult.engineUsed} local=${batchResult.isLocalFallback} " +
+                        "blocks=${translatedBlocks.size} token=${request.sessionToken}"
+                }
+            }
+        }
+    }
+
+    private suspend fun runVisionForBlocks(
+        originalBytes: ByteArray,
+        sfxMode: SfxTranslationMode,
+        bypassChineseSkip: Boolean,
+        pageNumber: Int,
+        maxPixels: Long = Long.MAX_VALUE,
+        onOcrProgress: ((Float) -> Unit)? = null,
+    ): PreparedOcrEntry? {
+        if (maxPixels < Long.MAX_VALUE) {
+            val probedPixels = probeEncodedImagePixels(originalBytes)
+            if (probedPixels > maxPixels) return null
+        }
+        val bitmap = decodeBitmap(originalBytes) ?: return null
+        try {
+            if (maxPixels < Long.MAX_VALUE) {
+                val decodedPixels = bitmap.width.toLong() * bitmap.height.toLong()
+                if (decodedPixels > maxPixels) return null
+            }
+            currentCoroutineContext().ensureActive()
+            val detectedBlocks = textDetector.detect(bitmap)
+            if (detectedBlocks.isEmpty()) {
+                return PreparedOcrEntry(
+                    recognizedBlocks = emptyList(),
+                    emptyReason = EmptyVisionReason.DETECTOR_ZERO_BLOCKS,
+                )
+            }
+
+            currentCoroutineContext().ensureActive()
+            val rawRecognizedBlocks = ocrEngine.recognize(
+                bitmap = bitmap,
+                blocks = detectedBlocks,
+                onProgress = onOcrProgress,
+            ).filter { it.originalText.isNotBlank() }
             if (rawRecognizedBlocks.isEmpty()) {
-                debugLogger?.info(STAGE, pageNumber = page.number) { "OCR returned 0 non-blank blocks -> NoText" }
-                cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
-                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
-                return@withContext
+                return PreparedOcrEntry(
+                    recognizedBlocks = emptyList(),
+                    emptyReason = EmptyVisionReason.OCR_ALL_BLANK,
+                )
             }
 
             val sfxFilteredBlocks = filterTranslatableBlocksAfterOcr(
                 rawRecognizedBlocks = rawRecognizedBlocks,
-                pageWidth = originalBitmap.width,
-                pageHeight = originalBitmap.height,
+                pageWidth = bitmap.width,
+                pageHeight = bitmap.height,
                 sfxMode = sfxMode,
-                pageNumber = page.number,
+                pageNumber = pageNumber,
             )
             if (sfxFilteredBlocks.isEmpty()) {
-                debugLogger?.info(STAGE, pageNumber = page.number) {
-                    "0 translatable blocks remain after post-OCR filters (sfxMode=$sfxMode) -> NoText"
-                }
-                cacheEmptyNoTextMeta(imageHash, configFingerprint, request.mangaId)
-                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
-                return@withContext
+                return PreparedOcrEntry(
+                    recognizedBlocks = emptyList(),
+                    emptyReason = EmptyVisionReason.POST_OCR_FILTERED,
+                )
             }
 
             val recognizedBlocks = filterAlreadyChineseContent(
                 blocks = sfxFilteredBlocks,
-                bypassChineseSkip = request.bypassCache,
-                pageNumber = page.number,
+                bypassChineseSkip = bypassChineseSkip,
+                pageNumber = pageNumber,
             )
             if (recognizedBlocks.isEmpty()) {
-                cacheEmptyNoTextMeta(
-                    imageHash = imageHash,
-                    configFingerprint = configFingerprint,
-                    mangaId = request.mangaId,
-                    engineUsed = SKIP_CHINESE_ENGINE_TAG,
-                )
-                markPageNoTextAndExtendPreload(page = page, sessionToken = request.sessionToken)
-                return@withContext
-            }
-
-            val effectiveMode = if (request.forceLocal) {
-                TranslationEngineMode.LOCAL_ONLY
-            } else {
-                preferences.engineMode.get()
-            }
-            val isLocalRequest = effectiveMode == TranslationEngineMode.LOCAL_ONLY
-            val activeLabel = if (isLocalRequest) {
-                LOCAL_ENGINE_LABEL
-            } else {
-                preferences.cloudModel.get().trim().ifEmpty { TranslationPreferences.DEFAULT_CLOUD_MODEL }
-            }
-            page.translationStateFlow.value = TranslationStatus.Translating(
-                engineLabel = activeLabel,
-                isLocalFallback = isLocalRequest,
-            )
-
-            val priorContext = collectPreviousPagesContext(request.key, request.sessionToken)
-            val context = preferences.buildContext(
-                mangaTitle = request.mangaTitle,
-                mangaId = request.mangaId,
-                previousPagesContext = priorContext,
-            )
-
-            val batchResult = if (request.forceLocal && textTranslator is FallbackTranslator) {
-                textTranslator.translatePage(
-                    blocks = recognizedBlocks,
-                    context = context,
-                    modeOverride = TranslationEngineMode.LOCAL_ONLY,
-                )
-            } else {
-                textTranslator.translatePage(
-                    blocks = recognizedBlocks,
-                    context = context,
+                return PreparedOcrEntry(
+                    recognizedBlocks = emptyList(),
+                    emptyReason = EmptyVisionReason.ALREADY_CHINESE,
                 )
             }
 
-            when (batchResult) {
-                is TranslationBatchResult.Failure -> {
-                    currentCoroutineContext().ensureActive()
-                    if (!isSessionActive(request.sessionToken)) {
-                        debugLogger?.info(STAGE, pageNumber = page.number) {
-                            "Discarded stale session translation failure token=${request.sessionToken} " +
-                                "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
-                        }
-                        resetIfInFlight(page)
-                        return@withContext
-                    }
-                    debugLogger?.warn(STAGE, pageNumber = page.number) {
-                        "Translation failed: ${batchResult.error.javaClass.simpleName} (${batchResult.error.message})"
-                    }
-                    when (val error = batchResult.error) {
-                        is TranslationFailure.LocalModelUnavailable -> {
-                            page.translationStateFlow.value = TranslationStatus.Unavailable(
-                                reason = error.message,
-                                kind = TranslationStatus.UnavailableReason.LOCAL_MODEL_PENDING,
-                            )
-                        }
-                        is TranslationFailure.ContentFiltered -> {
-                            page.translationStateFlow.value = TranslationStatus.Error(
-                                message = error.message,
-                                isContentFiltered = true,
-                                failure = error,
-                            )
-                        }
-                        else -> {
-                            page.translationStateFlow.value = TranslationStatus.Error(
-                                message = error.message,
-                                isContentFiltered = false,
-                                failure = error,
-                            )
-                        }
-                    }
-                }
-                is TranslationBatchResult.Success -> {
-                    val translatedBlocks = batchResult.applyTo(recognizedBlocks)
-                    val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
-                        .filter { it.translatedText.isNotBlank() }
-                    val meta = PageTranslationMeta(
-                        imageHash = imageHash,
-                        blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
-                        engineUsed = batchResult.engineUsed,
-                        translatedAtEpochMs = clock(),
-                        isLocalFallback = batchResult.isLocalFallback,
-                    )
-                    val allowMetaPersist = isSessionActive(request.sessionToken) ||
-                        preferences.cacheAutoCleanPolicy.get() ==
-                        TranslationCacheAutoCleanPolicy.SIZE_LIMIT_ONLY ||
-                        (request.mangaId != null && preferences.isCacheProtected(request.mangaId))
-                    if (allowMetaPersist) {
-                        withContext(NonCancellable) {
-                            cache.putMeta(imageHash, configFingerprint, meta, mangaId = request.mangaId)
-                            preferences.recordTranslationUsage(
-                                isLocalFallback = batchResult.isLocalFallback,
-                                promptTokens = batchResult.promptTokens,
-                                completionTokens = batchResult.completionTokens,
-                            )
-                        }
-                    }
-                    currentCoroutineContext().ensureActive()
-                    if (!isSessionActive(request.sessionToken)) {
-                        debugLogger?.info(STAGE, pageNumber = page.number) {
-                            "Discarded stale session translation result token=${request.sessionToken} " +
-                                "mangaId=${request.mangaId ?: UNKNOWN_MANGA_ID}"
-                        }
-                        resetIfInFlight(page)
-                        return@withContext
-                    }
-                    if (renderableBlocks.isEmpty()) {
-                        debugLogger?.info(STAGE, pageNumber = page.number) {
-                            "Translator returned all blank translations -> NoText (untouched original)"
-                        }
-                        markPageNoTextAndExtendPreload(
-                            page = page,
-                            sessionToken = request.sessionToken,
-                            bumpRevision = true,
-                        )
-                        return@withContext
-                    }
-                    recordDialogueHistory(request.key, request.sessionToken, translatedBlocks)
-
-                    page.translationStateFlow.value = TranslationStatus.Rendering
-                    bitmapReleased = true
-                    val renderedFile = renderAndCache(
-                        originalBitmap = originalBitmap,
-                        blocks = translatedBlocks,
-                        fontScale = fontScale,
-                        sfxMode = sfxMode,
-                        imageHash = imageHash,
-                        configFingerprint = configFingerprint,
-                        renderFingerprint = renderFingerprint,
-                        mangaId = request.mangaId,
-                        sessionToken = request.sessionToken,
-                    ) ?: run {
-                        resetIfInFlight(page)
-                        return@withContext
-                    }
-                    installRenderedFile(
-                        page = page,
-                        sessionToken = request.sessionToken,
-                        file = renderedFile,
-                        engineUsed = batchResult.engineUsed,
-                        isLocalFallback = batchResult.isLocalFallback,
-                    )
-                    debugLogger?.info(STAGE, pageNumber = page.number) {
-                        "Page ready engine=${batchResult.engineUsed} local=${batchResult.isLocalFallback} " +
-                            "blocks=${translatedBlocks.size} token=${request.sessionToken}"
-                    }
-                }
-            }
+            return PreparedOcrEntry(recognizedBlocks = recognizedBlocks)
         } finally {
-            if (!bitmapReleased) {
-                originalBitmap.recycle()
+            if (!bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    private suspend fun launchSpeculativeVisionPrefetchIfEligible(sessionToken: Long) {
+        if (isLowRamDevice() || !textDetector.isAvailable || !ocrEngine.isAvailable) return
+
+        val candidate = queueMutex.withLock {
+            if (!isSessionActive(sessionToken)) return@withLock null
+            val existing = inFlightSpeculativeOcr
+            if (existing != null) {
+                if (existing.sessionToken == sessionToken && existing.deferred.isActive) {
+                    return@withLock null
+                }
+                cancelSpeculativePrefetchLocked()
+            }
+            pendingQueue.values
+                .asSequence()
+                .filter { req ->
+                    req.sessionToken == sessionToken &&
+                        !req.bypassCache &&
+                        req.page.status == Page.State.Ready &&
+                        req.page.stream != null
+                }
+                .minByOrNull { it.priority }
+        } ?: return
+
+        val candidateBytes = try {
+            candidate.page.stream?.invoke()?.use { it.readBytes() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (candidateBytes == null || candidateBytes.isEmpty()) return
+
+        val imageHash = candidateBytes.toByteString().sha256().hex()
+        val fontScale = preferences.fontScale.get()
+        val sfxMode = preferences.sfxMode.get()
+        val configFp = preferences.configFingerprint(
+            mangaTitle = candidate.mangaTitle,
+            mangaId = candidate.mangaId,
+            forceLocal = candidate.forceLocal,
+        )
+        val renderFp = preferences.renderFingerprint(
+            scale = fontScale,
+            currentSfxMode = sfxMode,
+        )
+        val preparedKey = PreparedOcrKey(imageHash = imageHash, configFingerprint = configFp)
+        if (hasPreparedOcrEntry(preparedKey)) return
+        if (
+            cache.getRenderedFile(imageHash, configFp, renderFp, candidate.mangaId)?.exists() == true ||
+            cache.getMeta(imageHash, configFp, candidate.mangaId) != null
+        ) {
+            return
+        }
+
+        queueMutex.withLock {
+            if (!isSessionActive(sessionToken)) return
+            val existing = inFlightSpeculativeOcr
+            if (existing != null && existing.sessionToken == sessionToken && existing.deferred.isActive) {
+                return
+            }
+            val deferred = coordinatorScope.async(dispatcher) {
+                if (!isSessionActive(sessionToken) || isLowRamDevice()) return@async null
+                val entry = runVisionForBlocks(
+                    originalBytes = candidateBytes,
+                    sfxMode = sfxMode,
+                    bypassChineseSkip = false,
+                    pageNumber = candidate.page.number,
+                    maxPixels = maxSpeculativeImagePixels,
+                ) ?: return@async null
+                if (!isSessionActive(sessionToken)) return@async null
+                putPreparedOcrEntry(preparedKey, entry)
+                entry
+            }
+            inFlightSpeculativeOcr = InFlightSpeculativeOcr(
+                sessionToken = sessionToken,
+                pageKey = candidate.key,
+                cacheKey = preparedKey,
+                deferred = deferred,
+            )
+            deferred.invokeOnCompletion {
+                coordinatorScope.launch {
+                    queueMutex.withLock {
+                        if (inFlightSpeculativeOcr?.deferred === deferred) {
+                            inFlightSpeculativeOcr = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun consumeOrAwaitPreparedOcr(
+        sessionToken: Long,
+        cacheKey: PreparedOcrKey,
+        page: ReaderPage,
+    ): PreparedOcrEntry? {
+        takePreparedOcrEntry(cacheKey)?.let { return it }
+
+        val matchingDeferred = queueMutex.withLock {
+            val existing = inFlightSpeculativeOcr
+            if (existing != null && existing.sessionToken == sessionToken && existing.cacheKey == cacheKey) {
+                existing.deferred
+            } else {
+                null
+            }
+        } ?: return null
+
+        page.translationStateFlow.value = TranslationStatus.Detecting()
+        val awaited = try {
+            matchingDeferred.await()
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
+        } catch (_: Exception) {
+            null
+        }
+        val stored = takePreparedOcrEntry(cacheKey)
+        return stored ?: awaited
+    }
+
+    private fun hasPreparedOcrEntry(key: PreparedOcrKey): Boolean {
+        return synchronized(preparedOcrLock) {
+            key in preparedOcrCache
+        }
+    }
+
+    private fun putPreparedOcrEntry(key: PreparedOcrKey, entry: PreparedOcrEntry) {
+        synchronized(preparedOcrLock) {
+            preparedOcrCache[key] = entry
+        }
+    }
+
+    private fun takePreparedOcrEntry(key: PreparedOcrKey): PreparedOcrEntry? {
+        return synchronized(preparedOcrLock) {
+            preparedOcrCache.remove(key)
+        }
+    }
+
+    private fun removePreparedOcrEntry(key: PreparedOcrKey) {
+        synchronized(preparedOcrLock) {
+            val _ = preparedOcrCache.remove(key)
+        }
+    }
+
+    private fun clearPreparedOcrCache() {
+        synchronized(preparedOcrLock) {
+            preparedOcrCache.clear()
+        }
+    }
+
+    private fun cancelSpeculativePrefetchLocked() {
+        inFlightSpeculativeOcr?.deferred?.cancel()
+        inFlightSpeculativeOcr = null
+    }
+
+    private fun isTranslationPotentiallyEnabled(mangaId: Long): Boolean {
+        if (mangaId > 0L) {
+            val idStr = mangaId.toString()
+            if (idStr in preferences.disabledMangaIds.get()) return false
+            if (idStr in preferences.enabledMangaIds.get()) return true
+        }
+        return preferences.enabledByDefault.get() || preferences.autoEnableForJapaneseSources.get()
+    }
+
+    private fun cancelIdleVisionUnload() {
+        synchronized(sessionLock) {
+            idleVisionUnloadJob?.cancel()
+            idleVisionUnloadJob = null
+        }
+    }
+
+    private fun scheduleIdleVisionUnloadIfInactive() {
+        if (idleVisionUnloadDelayMs <= 0L) return
+        synchronized(sessionLock) {
+            if (activeMangaId != null || activeDirectTranslations.get() > 0) return
+            idleVisionUnloadJob?.cancel()
+            idleVisionUnloadJob = coordinatorScope.launch {
+                delay(idleVisionUnloadDelayMs)
+                val stillIdle = synchronized(sessionLock) {
+                    activeMangaId == null && activeDirectTranslations.get() == 0
+                }
+                if (!stillIdle) return@launch
+                textDetector.closeSessions()
+                ocrEngine.closeSessions()
+                debugLogger?.info(STAGE) { "Unloaded idle ONNX vision sessions" }
             }
         }
     }
@@ -1408,10 +1739,12 @@ class TranslationCoordinator(
                 )
             }
         } finally {
-            if (renderedBitmap != null && renderedBitmap !== originalBitmap) {
+            if (renderedBitmap != null && renderedBitmap !== originalBitmap && !renderedBitmap.isRecycled) {
                 renderedBitmap.recycle()
             }
-            originalBitmap.recycle()
+            if (!originalBitmap.isRecycled) {
+                originalBitmap.recycle()
+            }
         }
     }
 
@@ -1449,10 +1782,12 @@ class TranslationCoordinator(
             }
             file
         } finally {
-            if (renderedBitmap != null && renderedBitmap !== originalBitmap) {
+            if (renderedBitmap != null && renderedBitmap !== originalBitmap && !renderedBitmap.isRecycled) {
                 renderedBitmap.recycle()
             }
-            originalBitmap.recycle()
+            if (!originalBitmap.isRecycled) {
+                originalBitmap.recycle()
+            }
         }
     }
 
@@ -1555,12 +1890,36 @@ class TranslationCoordinator(
         const val OCR_MODELS_PENDING_REASON = "OCR models pending (M2)"
         const val SKIP_CHINESE_ENGINE_TAG = "skip-zh"
         const val MAX_NOTEXT_PRELOAD_EXTENSION = 4
+        const val MAX_PREPARED_OCR_ENTRIES = 4
+        const val DEFAULT_IDLE_VISION_UNLOAD_MS = 120_000L
+        const val MAX_SPECULATIVE_IMAGE_PIXELS = 12_000_000L
         private const val GRACE_WINDOW_PRIORITY = 100
         private const val LOCAL_ENGINE_LABEL = "Sakura-1.5B (Local)"
         private const val MAX_CONTEXT_LINES_PER_PAGE = 6
         private const val UNKNOWN_MANGA_ID = -1L
         private const val BYTES_PER_MB = 1024L * 1024L
+        private const val MIN_FREE_HEAP_FOR_SPECULATION_BYTES = 32L * BYTES_PER_MB
         private const val RENDERED_WEBP_QUALITY = 88
+
+        internal fun defaultIsLowRam(): Boolean {
+            val runtime = Runtime.getRuntime()
+            val maxMem = runtime.maxMemory()
+            if (maxMem <= 0L || maxMem == Long.MAX_VALUE) return false
+            val usedMem = runtime.totalMemory() - runtime.freeMemory()
+            return (maxMem - usedMem) < MIN_FREE_HEAP_FOR_SPECULATION_BYTES
+        }
+
+        private fun probeEncodedImagePixels(bytes: ByteArray): Long {
+            return runCatching {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                val _ = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                if (opts.outWidth > 0 && opts.outHeight > 0) {
+                    opts.outWidth.toLong() * opts.outHeight.toLong()
+                } else {
+                    0L
+                }
+            }.getOrDefault(0L)
+        }
 
         private fun defaultDecodeBitmap(bytes: ByteArray): Bitmap? {
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)

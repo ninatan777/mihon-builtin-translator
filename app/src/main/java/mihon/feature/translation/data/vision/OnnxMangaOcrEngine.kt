@@ -162,7 +162,15 @@ class OnnxMangaOcrEngine(
         }
     }
 
-    suspend fun closeSessions() {
+    override suspend fun warmUp(): Unit = withContext(Dispatchers.IO) {
+        if (!isAvailable) return@withContext
+        sessionMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            val _ = getOrLoadBundleLocked()
+        }
+    }
+
+    override suspend fun closeSessions() {
         sessionMutex.withLock {
             loadedBundle?.close()
             loadedBundle = null
@@ -195,18 +203,18 @@ class OnnxMangaOcrEngine(
         val env = OrtEnvironment.getEnvironment()
         val threads = min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
 
-        val encoderSession = OrtSession.SessionOptions().use { opts ->
-            opts.setIntraOpNumThreads(threads)
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            env.createSession(encoderFile.absolutePath, opts)
-        }
+        val (encoderSession, encoderEp) = createSessionWithXnnpackFallback(
+            env = env,
+            modelPath = encoderFile.absolutePath,
+            threads = threads,
+        )
 
-        val decoderSession = try {
-            OrtSession.SessionOptions().use { opts ->
-                opts.setIntraOpNumThreads(threads)
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                env.createSession(decoderFile.absolutePath, opts)
-            }
+        val (decoderSession, decoderEp) = try {
+            createSessionWithXnnpackFallback(
+                env = env,
+                modelPath = decoderFile.absolutePath,
+                threads = threads,
+            )
         } catch (e: Exception) {
             try {
                 encoderSession.close()
@@ -224,14 +232,40 @@ class OnnxMangaOcrEngine(
         loadedBundle = bundle
 
         debugLogger.info(STAGE) {
+            val epLabel = if (encoderEp == decoderEp) encoderEp else "$encoderEp/$decoderEp"
             val encInputs = encoderSession.inputNames.joinToString()
             val encOutputs = encoderSession.outputNames.joinToString()
             val decInputs = decoderSession.inputInfo.entries.joinToString { (k, v) -> "$k:${v.info}" }
             val decOutputs = decoderSession.outputNames.joinToString()
-            "Loaded Manga-OCR sessions in ${loadMark.elapsedNow().inWholeMilliseconds}ms | " +
+            "Loaded Manga-OCR sessions (ep=$epLabel) in ${loadMark.elapsedNow().inWholeMilliseconds}ms | " +
                 "vocab=${vocab.size} enc=($encInputs -> $encOutputs) dec=([$decInputs] -> $decOutputs)"
         }
         return bundle
+    }
+
+    private fun createSessionWithXnnpackFallback(
+        env: OrtEnvironment,
+        modelPath: String,
+        threads: Int,
+    ): Pair<OrtSession, String> {
+        val xnnpackSession = runCatching {
+            OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(threads)
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                env.createSession(modelPath, opts)
+            }
+        }.getOrNull()
+        if (xnnpackSession != null) {
+            return xnnpackSession to "xnnpack"
+        }
+
+        val cpuSession = OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(threads)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(modelPath, opts)
+        }
+        return cpuSession to "cpu"
     }
 
     private suspend fun recognizeSingleBlock(
@@ -584,10 +618,10 @@ class OnnxMangaOcrEngine(
             }
             return grayPixels
         } finally {
-            if (scaled != null && scaled !== cropped && scaled !== fullBitmap) {
+            if (scaled != null && scaled !== cropped && scaled !== fullBitmap && !scaled.isRecycled) {
                 scaled.recycle()
             }
-            if (cropped != null && cropped !== fullBitmap) {
+            if (cropped != null && cropped !== fullBitmap && !cropped.isRecycled) {
                 cropped.recycle()
             }
         }

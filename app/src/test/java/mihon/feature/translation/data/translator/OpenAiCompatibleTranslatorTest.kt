@@ -462,16 +462,103 @@ class OpenAiCompatibleTranslatorTest {
             capturedPromptBody shouldContain "Simplified or Traditional Chinese"
             mixedResult.translations shouldBe mapOf(1 to "", 2 to "今天天气真好呢。")
 
-            // All-empty response (entire page already Chinese) also succeeds cleanly instead of throwing ParseError
-            val allBlankTranslator = translatorWithInterceptor { req ->
+            val allBlankResult = translatorWithInterceptor { req ->
                 jsonResponse(
                     req,
                     200,
                     """{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"\"}]}"}}]}""",
                 )
-            }
-            val allBlankResult = allBlankTranslator.translatePage(sampleBlocks().take(1), TranslationContext())
+            }.translatePage(sampleBlocks().take(1), TranslationContext())
                 .shouldBeInstanceOf<TranslationBatchResult.Success>()
             allBlankResult.translations shouldBe mapOf(1 to "")
+        }
+
+    @Test
+    fun `auto-retries once on transient 429 503 or IOException and never retries 400 401 402 403 404`() =
+        runTest {
+            val okBody =
+                """{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"translations\":[{\"id\":1,\"text\":\"重试成功\"}]}"}}]}"""
+
+            // 1) Transient 429 -> retries once after 1200ms and succeeds
+            var calls429 = 0
+            val start429 = testScheduler.currentTime
+            val res429 = translatorWithInterceptor { req ->
+                calls429++
+                if (calls429 == 1) {
+                    jsonResponse(req, 429, """{"error":{"message":"Rate limit"}}""")
+                } else {
+                    jsonResponse(req, 200, okBody)
+                }
+            }.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            calls429 shouldBe 2
+            res429.translations[1] shouldBe "重试成功"
+            (testScheduler.currentTime - start429) shouldBe 1_200L
+
+            // 2) Transient 503 -> retries once after 600ms and succeeds
+            var calls503 = 0
+            val start503 = testScheduler.currentTime
+            val res503 = translatorWithInterceptor { req ->
+                calls503++
+                if (calls503 == 1) {
+                    jsonResponse(req, 503, """{"error":{"message":"Bad gateway"}}""")
+                } else {
+                    jsonResponse(req, 200, okBody)
+                }
+            }.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            calls503 shouldBe 2
+            res503.translations[1] shouldBe "重试成功"
+            (testScheduler.currentTime - start503) shouldBe 600L
+
+            // 3) Transient IOException -> retries once after 600ms and succeeds
+            var callsIo = 0
+            val startIo = testScheduler.currentTime
+            val resIo = translatorWithInterceptor { req ->
+                callsIo++
+                if (callsIo == 1) {
+                    throw SocketTimeoutException("Read timed out")
+                }
+                jsonResponse(req, 200, okBody)
+            }.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            callsIo shouldBe 2
+            resIo.translations[1] shouldBe "重试成功"
+            (testScheduler.currentTime - startIo) shouldBe 600L
+
+            // 4) Persistent 502 -> stops after 1 retry (2 total calls) and returns NetworkError(502)
+            var callsPersistent502 = 0
+            val fail502 = translatorWithInterceptor { req ->
+                callsPersistent502++
+                jsonResponse(req, 502, """{"error":{"message":"Upstream down"}}""")
+            }.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            callsPersistent502 shouldBe 2
+            fail502.error.shouldBeInstanceOf<TranslationFailure.NetworkError>().statusCode shouldBe 502
+
+            // 5) Non-retryable 401, 402, 403, 404, and 400 content-filter -> exactly 1 attempt each
+            for (nonRetryCode in listOf(401, 402, 403, 404)) {
+                var attempts = 0
+                val failure = translatorWithInterceptor { req ->
+                    attempts++
+                    jsonResponse(req, nonRetryCode, """{"error":{"message":"err-$nonRetryCode"}}""")
+                }.translatePage(sampleBlocks().take(1), TranslationContext())
+                    .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+                attempts shouldBe 1
+                when (nonRetryCode) {
+                    401, 403 -> failure.error.shouldBeInstanceOf<TranslationFailure.AuthError>()
+                    402 -> failure.error.shouldBeInstanceOf<TranslationFailure.Unknown>().statusCode shouldBe 402
+                    404 -> failure.error.shouldBeInstanceOf<TranslationFailure.Unknown>().statusCode shouldBe 404
+                }
+            }
+
+            var filterAttempts = 0
+            val filterFail = translatorWithInterceptor { req ->
+                filterAttempts++
+                jsonResponse(req, 400, """{"error":{"message":"Blocked by content_filter policy"}}""")
+            }.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            filterAttempts shouldBe 1
+            filterFail.error.shouldBeInstanceOf<TranslationFailure.ContentFiltered>()
         }
 }

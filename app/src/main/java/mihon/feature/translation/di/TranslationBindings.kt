@@ -1,6 +1,8 @@
 package mihon.feature.translation.di
 
+import android.app.ActivityManager
 import android.content.Context
+import androidx.core.content.getSystemService
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.BindingContainer
 import dev.zacsweers.metro.Provides
@@ -166,6 +168,7 @@ object TranslationBindings {
     @Provides
     @SingleIn(AppScope::class)
     fun providesTranslationCoordinator(
+        context: Context,
         textDetector: TextDetector,
         ocrEngine: OcrEngine,
         textTranslator: TextTranslator,
@@ -175,6 +178,7 @@ object TranslationBindings {
         debugLogger: TranslationDebugLogger,
         @AppCoroutineScope appScope: CoroutineScope,
     ): TranslationCoordinator {
+        val activityManager = context.getSystemService<ActivityManager>()
         return TranslationCoordinator(
             textDetector = textDetector,
             ocrEngine = ocrEngine,
@@ -184,6 +188,10 @@ object TranslationBindings {
             preferences = preferences,
             parentScope = appScope,
             debugLogger = debugLogger,
+            isLowRamDevice = {
+                activityManager?.isLowRamDevice == true ||
+                    TranslationCoordinator.defaultIsLowRam()
+            },
         )
     }
 

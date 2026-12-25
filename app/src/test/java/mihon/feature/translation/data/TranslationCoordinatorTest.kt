@@ -8,21 +8,25 @@ import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
+import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import mihon.feature.translation.data.debug.TranslationDebugLogger
 import mihon.feature.translation.data.vision.PlaceholderOcrEngine
 import mihon.feature.translation.data.vision.PlaceholderTextDetector
 import mihon.feature.translation.domain.engine.ImageTypesetter
@@ -42,6 +46,7 @@ import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import tachiyomi.domain.chapter.model.Chapter
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.time.ZoneOffset
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -285,6 +290,10 @@ class TranslationCoordinatorTest {
 
             every { detector.isAvailable } returns true
             every { ocr.isAvailable } returns true
+            coEvery { detector.warmUp() } returns Unit
+            coEvery { ocr.warmUp() } returns Unit
+            coEvery { detector.closeSessions() } returns Unit
+            coEvery { ocr.closeSessions() } returns Unit
             coEvery { detector.detect(any()) } returns listOf(
                 TextBlock(1, 10f, 10f, 60f, 140f, isVertical = true, originalText = ""),
             )
@@ -386,6 +395,10 @@ class TranslationCoordinatorTest {
 
         every { detector.isAvailable } returns true
         every { ocr.isAvailable } returns true
+        coEvery { detector.warmUp() } returns Unit
+        coEvery { ocr.warmUp() } returns Unit
+        coEvery { detector.closeSessions() } returns Unit
+        coEvery { ocr.closeSessions() } returns Unit
         coEvery { detector.detect(any()) } returns listOf(
             TextBlock(1, 10f, 10f, 60f, 140f, isVertical = true, originalText = ""),
         )
@@ -557,6 +570,10 @@ class TranslationCoordinatorTest {
 
             every { detector.isAvailable } returns true
             every { ocr.isAvailable } returns true
+            coEvery { detector.warmUp() } returns Unit
+            coEvery { ocr.warmUp() } returns Unit
+            coEvery { detector.closeSessions() } returns Unit
+            coEvery { ocr.closeSessions() } returns Unit
 
             val rawBlocks = listOf(
                 TextBlock(1, 20f, 20f, 60f, 100f, isVertical = true, originalText = "……"),
@@ -952,5 +969,205 @@ class TranslationCoordinatorTest {
             pages[2].translationStateFlow.value shouldBe TranslationStatus.NoText
             pages[2].translatedStream shouldBe null
             coVerify(exactly = renderCallsBeforeP2) { val _ = typesetter.render(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `speculatively prefetches next page OCR during cloud wait while keeping dialogue context sequential`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+            coEvery { detector.warmUp() } returns Unit
+            coEvery { ocr.warmUp() } returns Unit
+            coEvery { detector.closeSessions() } returns Unit
+            coEvery { ocr.closeSessions() } returns Unit
+
+            val visionBitmaps = ArrayList<Bitmap>()
+            fun makePageBitmap(bytes: ByteArray): Bitmap {
+                val pageIdx = bytes.decodeToString().substringAfterLast('-').toInt()
+                return mockk<Bitmap>(relaxed = true) {
+                    every { width } returns if (pageIdx == 2) 4000 else 900
+                    every { height } returns if (pageIdx == 2) 3500 else 1300
+                }.also { visionBitmaps.add(it) }
+            }
+
+            var ocrCalls = 0
+            coEvery { detector.detect(any()) } returns listOf(
+                TextBlock(1, 20f, 20f, 100f, 220f, isVertical = true, originalText = ""),
+            )
+            coEvery { ocr.recognize(any(), any(), any()) } answers {
+                ocrCalls++
+                val text = if (ocrCalls == 1) "一ページ目の台詞" else "二ページ目の台詞"
+                listOf(TextBlock(1, 20f, 20f, 100f, 220f, isVertical = true, originalText = text))
+            }
+            coEvery { typesetter.render(any(), any(), any(), any()) } answers { firstArg() }
+
+            val page0CloudGate = CompletableDeferred<TranslationBatchResult>()
+            val capturedContexts = ArrayList<TranslationContext>()
+            var cloudCalls = 0
+            coEvery { translator.translatePage(any(), capture(capturedContexts)) } coAnswers {
+                cloudCalls++
+                if (cloudCalls == 1) {
+                    page0CloudGate.await()
+                } else {
+                    TranslationBatchResult.Success(
+                        translations = mapOf(1 to "第二页的台词"),
+                        engineUsed = "deepseek-chat",
+                    )
+                }
+            }
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(1)
+                debugLogEnabled.set(true)
+            }
+            val logger = TranslationDebugLogger(
+                preferences = preferences,
+                parentScope = backgroundScope,
+                isDebugBuild = true,
+                ioDispatcher = dispatcher,
+                appendLineToFile = { _, _ -> },
+                locationInfoProvider = {
+                    TranslationDebugLogger.LogLocationInfo(isCustom = false, path = "mem")
+                },
+                nowEpochMs = { 1_700_000_000_000L },
+                zoneId = ZoneOffset.UTC,
+            )
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = makeCache(),
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = ::makePageBitmap,
+                encodeBitmap = { "rendered-overlap".encodeToByteArray() },
+                debugLogger = logger,
+                isLowRamDevice = { false },
+            )
+
+            val pages = makeChapterPages(chapterId = 606L, count = 3)
+            coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 31L, mangaTitle = "Overlap")
+            runCurrent()
+
+            // While Page 0 is still waiting on Cloud API, Page 1's vision stage has ALREADY finished & recycled!
+            pages[0].translationStateFlow.value.shouldBeInstanceOf<TranslationStatus.Translating>()
+            cloudCalls shouldBe 1
+            coVerify(exactly = 2) { val _ = detector.detect(any()) }
+            coVerify(exactly = 2) { val _ = ocr.recognize(any(), any(), any()) }
+            visionBitmaps.size shouldBe 2
+            verify(exactly = 1) { visionBitmaps[0].recycle() }
+            verify(exactly = 1) { visionBitmaps[1].recycle() }
+
+            // Release Page 0's cloud translation -> Page 1 hits preparedOcrCache with Page 0's sequential context
+            page0CloudGate.complete(
+                TranslationBatchResult.Success(
+                    translations = mapOf(1 to "第一页的台词"),
+                    engineUsed = "deepseek-chat",
+                ),
+            )
+            advanceUntilIdle()
+
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            // Zero redundant detect/OCR calls on Page 1
+            coVerify(exactly = 2) { val _ = detector.detect(any()) }
+            coVerify(exactly = 2) { val _ = ocr.recognize(any(), any(), any()) }
+            capturedContexts.size shouldBe 2
+            capturedContexts[1].previousPagesContext shouldContain "一ページ目の台詞 => 第一页的台词"
+            logger.formatAllEntries() shouldContain "[COORD][P2] Speculative OCR prefetch hit"
+
+            // Oversized (>12MP: 4000x3500 = 14MP) Page 2 is skipped by speculative prefetch
+            val page1Gate = CompletableDeferred<TranslationBatchResult>()
+            val pagesOversized = makeChapterPages(chapterId = 607L, count = 3)
+            coEvery { translator.translatePage(any(), any()) } coAnswers { page1Gate.await() }
+            coordinator.onPageSelected(pagesOversized, currentIndex = 1, mangaId = 31L, mangaTitle = "Oversized")
+            runCurrent()
+            // Only Page 1 ran detect; 14MP Page 2 was NOT speculatively OCR'd
+            coVerify(exactly = 3) { val _ = detector.detect(any()) }
+            page1Gate.complete(
+                TranslationBatchResult.Success(translations = mapOf(1 to "完成"), engineUsed = "deepseek-chat"),
+            )
+            advanceUntilIdle()
+        }
+
+    @Test
+    fun `warms up ONNX asynchronously on beginMangaSession and unloads after 120s idle unless resumed`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+            coEvery { detector.warmUp() } returns Unit
+            coEvery { ocr.warmUp() } returns Unit
+            coEvery { detector.closeSessions() } returns Unit
+            coEvery { ocr.closeSessions() } returns Unit
+
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                debugLogEnabled.set(true)
+            }
+            val logger = TranslationDebugLogger(
+                preferences = preferences,
+                parentScope = backgroundScope,
+                isDebugBuild = true,
+                ioDispatcher = dispatcher,
+                appendLineToFile = { _, _ -> },
+                locationInfoProvider = {
+                    TranslationDebugLogger.LogLocationInfo(isCustom = false, path = "mem")
+                },
+                nowEpochMs = { 1_700_000_000_000L },
+                zoneId = ZoneOffset.UTC,
+            )
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = mockk(relaxed = true),
+                imageTypesetter = mockk(relaxed = true),
+                cache = makeCache(),
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                debugLogger = logger,
+            )
+
+            // 1) beginMangaSession triggers async warmup when models are available
+            val token1 = coordinator.beginMangaSession(mangaId = 501L)
+            runCurrent()
+            coVerify(exactly = 1) { detector.warmUp() }
+            coVerify(exactly = 1) { ocr.warmUp() }
+
+            // 2) Ending session schedules 120s idle timer, but reopening at 90s cancels the unload
+            coordinator.endMangaSession(sessionToken = token1, mangaId = 501L)
+            advanceTimeBy(90_000L)
+            runCurrent()
+            coVerify(exactly = 0) { detector.closeSessions() }
+            coVerify(exactly = 0) { ocr.closeSessions() }
+
+            val token2 = coordinator.beginMangaSession(mangaId = 501L)
+            advanceTimeBy(60_000L)
+            runCurrent()
+            coVerify(exactly = 0) { detector.closeSessions() }
+            coVerify(exactly = 0) { ocr.closeSessions() }
+
+            // 3) Ending session and remaining idle for full 120s unloads ONNX vision sessions
+            coordinator.endMangaSession(sessionToken = token2, mangaId = 501L)
+            advanceTimeBy(119_000L)
+            runCurrent()
+            coVerify(exactly = 0) { detector.closeSessions() }
+
+            advanceTimeBy(1_000L)
+            runCurrent()
+            coVerify(exactly = 1) { detector.closeSessions() }
+            coVerify(exactly = 1) { ocr.closeSessions() }
+            logger.formatAllEntries() shouldContain "[COORD] Unloaded idle ONNX vision sessions"
         }
 }

@@ -11,4 +11,8 @@ interface OcrEngine {
         blocks: List<TextBlock>,
         onProgress: ((Float) -> Unit)? = null,
     ): List<TextBlock>
+
+    suspend fun warmUp() {}
+
+    suspend fun closeSessions() {}
 }

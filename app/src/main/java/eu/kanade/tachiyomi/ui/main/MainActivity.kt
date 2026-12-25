@@ -688,6 +688,13 @@ class MainActivity : BaseActivity() {
                 navigator.openSettings(twoPane = resources.configuration.isTabletUi())
                 null
             }
+            INTENT_OPEN_TRANSLATION_SETTINGS -> {
+                navigator.openSettings(
+                    screen = mihon.feature.translation.ui.SettingsTranslationScreen,
+                    twoPane = resources.configuration.isTabletUi(),
+                )
+                null
+            }
             Intent.ACTION_SEARCH, Intent.ACTION_SEND, "com.google.android.gms.actions.SEARCH_ACTION" -> {
                 // If the intent match the "standard" Android search intent
                 // or the Google-specific search intent (triggered by saying or typing "search *query* on *Tachiyomi*" in Google Search/Google Assistant)
@@ -741,6 +748,7 @@ class MainActivity : BaseActivity() {
         const val INTENT_SEARCH = "eu.kanade.tachiyomi.SEARCH"
         const val INTENT_SEARCH_QUERY = "query"
         const val INTENT_SEARCH_FILTER = "filter"
+        const val INTENT_OPEN_TRANSLATION_SETTINGS = "eu.kanade.tachiyomi.OPEN_TRANSLATION_SETTINGS"
     }
 }
 

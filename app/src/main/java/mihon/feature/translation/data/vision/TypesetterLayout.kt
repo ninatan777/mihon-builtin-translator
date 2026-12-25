@@ -23,6 +23,14 @@ internal object TypesetterLayout {
     private const val CONSECUTIVE_ELLIPSIS_ADVANCE = 0.78f
     private const val CONSECUTIVE_DASH_ADVANCE = 0.72f
     private const val CORNER_PUNCTUATION_ADVANCE = 0.85f
+    private const val TATE_CHU_YOKO_PUNCT_SCALE = 0.84f
+    private const val TATE_CHU_YOKO_ALNUM_SCALE = 0.82f
+
+    private val TATE_CHU_YOKO_PUNCT_PAIRS = setOf(
+        "！？", "？！", "！！", "？？",
+        "!?", "?!", "!!", "??",
+        "!？", "！?", "?！", "？!",
+    )
 
     private const val DARK_INK_COLOR = 0xFF181818.toInt()
     private const val LIGHT_INK_COLOR = 0xFFF5F5F5.toInt()
@@ -81,13 +89,34 @@ internal object TypesetterLayout {
     )
 
     data class VerticalGlyph(
-        val char: Char,
+        val text: String,
         val rotateDegrees: Float = 0f,
         val offsetXFraction: Float = 0f,
         val offsetYFraction: Float = 0f,
         val cellAdvanceFactor: Float = 1f,
         val centerByInkBounds: Boolean = false,
-    )
+        val fontScaleFactor: Float = 1f,
+        val isTateChuYoko: Boolean = false,
+    ) {
+        constructor(
+            char: Char,
+            rotateDegrees: Float = 0f,
+            offsetXFraction: Float = 0f,
+            offsetYFraction: Float = 0f,
+            cellAdvanceFactor: Float = 1f,
+            centerByInkBounds: Boolean = false,
+        ) : this(
+            text = char.toString(),
+            rotateDegrees = rotateDegrees,
+            offsetXFraction = offsetXFraction,
+            offsetYFraction = offsetYFraction,
+            cellAdvanceFactor = cellAdvanceFactor,
+            centerByInkBounds = centerByInkBounds,
+        )
+
+        val char: Char
+            get() = text.first()
+    }
 
     sealed interface TextLayoutPlan {
         val fontSizePx: Float
@@ -375,6 +404,56 @@ internal object TypesetterLayout {
         }
     }
 
+    internal fun tokenizeVerticalGlyphs(paragraph: String): List<VerticalGlyph> {
+        val glyphs = ArrayList<VerticalGlyph>(paragraph.length)
+        var i = 0
+        while (i < paragraph.length) {
+            if (i + 1 < paragraph.length) {
+                val pair = paragraph.substring(i, i + 2)
+                if (pair in TATE_CHU_YOKO_PUNCT_PAIRS) {
+                    glyphs.add(
+                        VerticalGlyph(
+                            text = pair,
+                            centerByInkBounds = true,
+                            fontScaleFactor = TATE_CHU_YOKO_PUNCT_SCALE,
+                            isTateChuYoko = true,
+                        ),
+                    )
+                    i += 2
+                    continue
+                }
+                if (
+                    isTateChuYokoAlnum(paragraph[i]) &&
+                    isTateChuYokoAlnum(paragraph[i + 1]) &&
+                    (i == 0 || !isAsciiAlnumBoundary(paragraph[i - 1])) &&
+                    (i + 2 >= paragraph.length || !isAsciiAlnumBoundary(paragraph[i + 2]))
+                ) {
+                    glyphs.add(
+                        VerticalGlyph(
+                            text = pair,
+                            centerByInkBounds = true,
+                            fontScaleFactor = TATE_CHU_YOKO_ALNUM_SCALE,
+                            isTateChuYoko = true,
+                        ),
+                    )
+                    i += 2
+                    continue
+                }
+            }
+            glyphs.add(mapVerticalGlyph(paragraph[i]))
+            i++
+        }
+        return glyphs
+    }
+
+    private fun isTateChuYokoAlnum(ch: Char): Boolean {
+        return ch in '0'..'9' || ch in 'A'..'Z'
+    }
+
+    private fun isAsciiAlnumBoundary(ch: Char): Boolean {
+        return ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z'
+    }
+
     internal fun wrapVerticalColumns(
         text: String,
         maxCharsPerColumn: Int,
@@ -386,15 +465,12 @@ internal object TypesetterLayout {
             val trimmed = paragraph.trim()
             if (trimmed.isEmpty()) continue
             var current = mutableListOf<VerticalGlyph>()
+            val tokens = tokenizeVerticalGlyphs(trimmed)
 
-            var i = 0
-            while (i < trimmed.length) {
-                val rawChar = trimmed[i]
-                val glyph = mapVerticalGlyph(rawChar)
-
+            for (glyph in tokens) {
                 if (current.size >= maxCharsPerColumn) {
                     // Avoid starting a new column with closing punctuation when possible
-                    if (rawChar in CLOSING_PUNCTUATION && current.size > 1 && maxCharsPerColumn > 1) {
+                    if (glyph.char in CLOSING_PUNCTUATION && current.size > 1 && maxCharsPerColumn > 1) {
                         val carried = current.removeAt(current.lastIndex)
                         columns.add(current)
                         current = mutableListOf(carried, glyph)
@@ -405,7 +481,6 @@ internal object TypesetterLayout {
                 } else {
                     current.add(glyph)
                 }
-                i++
             }
             if (current.isNotEmpty()) {
                 columns.add(current)
@@ -421,9 +496,12 @@ internal object TypesetterLayout {
     private fun applyCohesiveVerticalSpacing(column: List<VerticalGlyph>): List<VerticalGlyph> {
         if (column.size <= 1) return column
         return column.mapIndexed { index, glyph ->
+            if (glyph.isTateChuYoko) return@mapIndexed glyph
             val ch = glyph.char
-            val prevChar = column.getOrNull(index - 1)?.char
-            val nextChar = column.getOrNull(index + 1)?.char
+            val prevGlyph = column.getOrNull(index - 1)?.takeIf { !it.isTateChuYoko }
+            val nextGlyph = column.getOrNull(index + 1)?.takeIf { !it.isTateChuYoko }
+            val prevChar = prevGlyph?.char
+            val nextChar = nextGlyph?.char
             when {
                 ch in ELLIPSIS_CHARS && (prevChar in ELLIPSIS_CHARS || nextChar in ELLIPSIS_CHARS) ->
                     glyph.copy(cellAdvanceFactor = CONSECUTIVE_ELLIPSIS_ADVANCE)

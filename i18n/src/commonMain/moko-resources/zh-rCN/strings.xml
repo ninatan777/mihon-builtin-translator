@@ -1055,8 +1055,10 @@
     <string name="translation_status_network_error">翻译网络错误</string>
     <string name="translation_status_error">翻译出错</string>
     <string name="translation_error_api_key_missing">尚未配置云端 API Key</string>
-    <string name="translation_error_auth_failed">API Key 认证失败（HTTP 401/403）</string>
-    <string name="translation_error_rate_limited">请求过于频繁（HTTP 429），请稍后重试</string>
+    <string name="translation_error_auth_failed">API Key 无效或无权限（HTTP 401/403），请在翻译设置中核对密钥</string>
+    <string name="translation_error_insufficient_balance">API 账户余额不足（HTTP 402），请充值或更换服务商</string>
+    <string name="translation_error_model_or_url_not_found">模型名称或接口地址不存在（HTTP 404），请检查模型 ID 与 Base URL</string>
+    <string name="translation_error_rate_limited">接口请求频率超限（HTTP 429），请稍后点击重译</string>
     <string name="translation_error_content_filtered">请求被服务商内容风控拦截</string>
     <string name="translation_error_server_http">服务商接口服务器异常（HTTP %1$d）</string>
     <string name="translation_error_network">网络请求失败，请检查网络连接或接口地址</string>
@@ -1124,4 +1126,10 @@
     <string name="pref_translation_clear_cache_target_both">同时删除翻译结果和章节原图缓存</string>
     <string name="pref_translation_clear_cache_chapter_note">说明：章节原图缓存仅清理在线阅读临时图片缓存（%1$s），绝不会删除您手动离线下载保存的漫画章节。</string>
     <string name="pref_translation_cache_cleared_both">已清理 %1$d 项翻译缓存与 %2$d 项章节原图缓存</string>
+    <string name="translation_status_ocr_pending_action">未装OCR · 点此设置</string>
+    <string name="translation_status_local_pending_action">缺本地模型 · 设置</string>
+    <string name="translation_status_api_key_missing_action">未填Key · 点此配置</string>
+    <string name="translation_status_auth_invalid_action">Key无效 · 点此设置</string>
+    <string name="translation_status_quota_402_action">余额不足 · 点此设置</string>
+    <string name="translation_status_not_found_404_action">模型/地址错 · 设置</string>
 </resources>
