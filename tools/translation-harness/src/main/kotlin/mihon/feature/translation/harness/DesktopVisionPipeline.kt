@@ -382,7 +382,7 @@ internal class DesktopVisionPipeline(
             detScore = block.confidence,
         )
 
-        val shouldTrySplit = MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+        val canInspectSplit = MangaOcrColumnSplitter.canInspectForMultiBandSplit(
             cropWidth = cropRect.width,
             cropHeight = cropRect.height,
             firstPassRawLength = firstRaw.decodedText.length,
@@ -392,7 +392,7 @@ internal class DesktopVisionPipeline(
         )
 
         var splitDebugNote: String? = null
-        if (shouldTrySplit) {
+        if (canInspectSplit) {
             val fullCropGray = extractFullCropGrayscale(fullImage, cropRect)
             val splitPlan = MangaOcrColumnSplitter.planSplit(
                 grayPixels = fullCropGray,
@@ -400,8 +400,21 @@ internal class DesktopVisionPipeline(
                 cropH = cropRect.height,
                 isVertical = block.isVertical,
             )
+            val shouldTrySplit = splitPlan != null &&
+                splitPlan.slices.size >= 2 &&
+                MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+                    cropWidth = cropRect.width,
+                    cropHeight = cropRect.height,
+                    firstPassRawLength = firstRaw.decodedText.length,
+                    firstPassAvgProb = firstRaw.avgTokenProb,
+                    firstPassRejectedAsHallucination = firstRejected,
+                    detScore = block.confidence,
+                    detectedBands = splitPlan.detectedBands,
+                )
             if (splitPlan == null || splitPlan.slices.size < 2) {
                 splitDebugNote = "planSplit returned <2 slices on ${cropRect.width}x${cropRect.height}"
+            } else if (!shouldTrySplit) {
+                splitDebugNote = "skipped split (bands=${splitPlan.detectedBands}, single-pass sufficient)"
             } else {
                 val axisLabel = when (splitPlan.axis) {
                     MangaOcrColumnSplitter.SplitAxis.VERTICAL_COLUMNS_RTL -> "vertical"
@@ -447,18 +460,38 @@ internal class DesktopVisionPipeline(
                         splitText = splitText,
                         splitAvgProb = splitProb,
                         splitRejectedAsHallucination = splitRejected,
+                        detectedBands = splitPlan.detectedBands,
                     )
                     if (acceptedSplit) {
+                        val resolvedVertical = when (splitPlan.axis) {
+                            MangaOcrColumnSplitter.SplitAxis.HORIZONTAL_LINES_TTB ->
+                                if (splitPlan.detectedBands >= MangaOcrColumnSplitter.MIN_MULTIBAND_COUNT) {
+                                    false
+                                } else {
+                                    block.isVertical
+                                }
+                            MangaOcrColumnSplitter.SplitAxis.VERTICAL_COLUMNS_RTL ->
+                                if (splitPlan.detectedBands >= MangaOcrColumnSplitter.MIN_MULTIBAND_COUNT) {
+                                    true
+                                } else {
+                                    block.isVertical
+                                }
+                        }
                         return BlockDiagnostic(
-                            block = block.copy(originalText = splitText, ocrConfidence = splitProb),
+                            block = block.copy(
+                                isVertical = resolvedVertical,
+                                originalText = splitText,
+                                ocrConfidence = splitProb,
+                            ),
                             rawOcrText = splitText,
                             disposition = BlockDisposition.TRANSLATE,
                             ocrElapsedMs = mark.elapsedNow().inWholeMilliseconds,
                             splitSlices = splitPlan.slices.size,
-                            splitAxis = axisLabel,
+                            splitAxis = "$axisLabel,bands=${splitPlan.detectedBands}",
                         )
                     }
-                    splitDebugNote = "rejected split=${splitPlan.slices.size}($axisLabel) " +
+                    splitDebugNote = "rejected split=${splitPlan.slices.size}($axisLabel," +
+                        "bands=${splitPlan.detectedBands}) " +
                         "ocr=${"%.2f".format(java.util.Locale.US, splitProb)} " +
                         "hallucinationGate=$splitRejected text=\"$splitText\""
                 } else {
@@ -500,7 +533,12 @@ internal class DesktopVisionPipeline(
             return emptyResult.copy(skippedBlankMetrics = inkMetrics)
         }
 
-        val croppedBuffer = grayscale224ToPlanarRgbBuffer(grayPixels224)
+        val normalizedGray224 = MangaOcrPostProcessor.normalizeGrayscaleForOcr(
+            grayPixels = grayPixels224,
+            width = OCR_INPUT_SIZE,
+            height = OCR_INPUT_SIZE,
+        )
+        val croppedBuffer = grayscale224ToPlanarRgbBuffer(normalizedGray224)
         val imageShape = longArrayOf(1L, 3L, OCR_INPUT_SIZE.toLong(), OCR_INPUT_SIZE.toLong())
         var encoderHiddenTensor: OnnxTensor? = null
         var encoderMaskTensor: OnnxTensor? = null

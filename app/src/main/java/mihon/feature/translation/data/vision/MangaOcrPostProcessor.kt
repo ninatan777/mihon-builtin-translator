@@ -2,6 +2,9 @@ package mihon.feature.translation.data.vision
 
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -19,16 +22,25 @@ internal object MangaOcrPostProcessor {
     const val MIN_BUBBLE_TEXT_OCR_PROB = 0.45f
     const val VERY_HIGH_DET_FREE_TEXT_SCORE = 0.85f
     const val HIGH_DET_FREE_TEXT_SCORE = 0.80f
+    const val MID_HIGH_DET_LARGE_FREE_TEXT_SCORE = 0.75f
     const val MID_DET_FREE_TEXT_SCORE = 0.65f
     const val MIN_HIGH_DET_FREE_TEXT_OCR_PROB = 0.65f
     const val MIN_MID_DET_FREE_TEXT_OCR_PROB = 0.80f
     const val MIN_LOW_DET_FREE_TEXT_OCR_PROB = 0.85f
     const val STRICT_LONG_FREE_TEXT_OCR_PROB = 0.88f
+    const val MID_HIGH_DET_LARGE_LONG_FREE_TEXT_OCR_PROB = 0.80f
     const val HIGH_DET_LONG_FREE_TEXT_OCR_PROB = 0.78f
     const val LARGE_NARRATION_LONG_FREE_TEXT_OCR_PROB = 0.70f
     const val LARGE_NARRATION_MIN_AREA_PX = 25_000f
     const val MAX_LOW_CONFIDENCE_FREE_TEXT_CORE_LEN = 45
     const val MIN_HALLUCINATION_ASCII_LETTERS = 10
+
+    const val LIGHT_ON_DARK_MAX_BG_LUM = 110f
+    const val LIGHT_ON_DARK_MIN_INK_DELTA = 35f
+    const val LOW_CONTRAST_LIGHT_BG_MIN_SPAN = 20f
+    const val LOW_CONTRAST_LIGHT_BG_MAX_SPAN = 175f
+    private const val NORMALIZED_PAPER_WHITE = 248f
+    private const val NORMALIZED_INK_BLACK = 8f
 
     const val INNER_CORE_BORDER_RATIO = 0.10f
     const val MIN_INK_STD_DEV = 14f
@@ -277,12 +289,15 @@ internal object MangaOcrPostProcessor {
         detScore: Float,
         boxArea: Float,
     ): Float {
+        val isLargeBox = boxArea >= LARGE_NARRATION_MIN_AREA_PX
         return when {
-            detScore < HIGH_DET_FREE_TEXT_SCORE -> STRICT_LONG_FREE_TEXT_OCR_PROB
-            detScore >= VERY_HIGH_DET_FREE_TEXT_SCORE &&
-                (boxArea == 0f || boxArea >= LARGE_NARRATION_MIN_AREA_PX) ->
+            detScore >= VERY_HIGH_DET_FREE_TEXT_SCORE && (boxArea == 0f || isLargeBox) ->
                 LARGE_NARRATION_LONG_FREE_TEXT_OCR_PROB
-            else -> HIGH_DET_LONG_FREE_TEXT_OCR_PROB
+            detScore >= HIGH_DET_FREE_TEXT_SCORE ->
+                HIGH_DET_LONG_FREE_TEXT_OCR_PROB
+            detScore >= MID_HIGH_DET_LARGE_FREE_TEXT_SCORE && isLargeBox ->
+                MID_HIGH_DET_LARGE_LONG_FREE_TEXT_OCR_PROB
+            else -> STRICT_LONG_FREE_TEXT_OCR_PROB
         }
     }
 
@@ -393,6 +408,85 @@ internal object MangaOcrPostProcessor {
             brightInkRatio = brightInkRatio,
             hasSufficientContrast = sufficient,
         )
+    }
+
+    /**
+     * Normalizes grayscale polarity and dynamic range (`0..255`) AFTER [analyzeInkContrast]:
+     * - Light-on-dark (`bgLum < 110` and `p98 - bgLum >= 35`, e.g. white text on `#3A3A3A` dark gray):
+     *   inverts and stretches `bgLum..p98` to `248..8` so Manga-OCR sees crisp black ink on white paper.
+     * - Low-contrast dark-on-light (`bgLum >= 110` and `(p98 - p2) in 20..175`):
+     *   stretches `p2..p98` to `0..255`.
+     * - Normal high-contrast black-on-white: returned untouched without extra allocation.
+     */
+    fun normalizeGrayscaleForOcr(
+        grayPixels: FloatArray,
+        width: Int = 224,
+        height: Int = 224,
+    ): FloatArray {
+        val total = width * height
+        if (width <= 0 || height <= 0 || grayPixels.size < total) return grayPixels
+
+        val fullHist = IntArray(256)
+        val weightedBgHist = IntArray(256)
+        var weightedTotal = 0
+        val borderX = max(2, width / 10)
+        val borderY = max(2, height / 10)
+
+        for (y in 0 until height) {
+            val rowOffset = y * width
+            val isBorderY = y < borderY || y >= height - borderY
+            for (x in 0 until width) {
+                val bin = grayPixels[rowOffset + x].roundToInt().coerceIn(0, 255)
+                fullHist[bin]++
+                val isBorder = isBorderY || x < borderX || x >= width - borderX
+                val w = if (isBorder) 2 else 1
+                weightedBgHist[bin] += w
+                weightedTotal += w
+            }
+        }
+
+        val p2 = percentileFromHistogram(fullHist, total, 0.02f)
+        val p98 = percentileFromHistogram(fullHist, total, 0.98f)
+        val bgLum = percentileFromHistogram(weightedBgHist, weightedTotal, 0.50f)
+
+        if (bgLum < LIGHT_ON_DARK_MAX_BG_LUM && (p98 - bgLum) >= LIGHT_ON_DARK_MIN_INK_DELTA) {
+            val darkAnchor = bgLum
+            val brightAnchor = max(bgLum + LIGHT_ON_DARK_MIN_INK_DELTA, p98)
+            val invSpan = 1f / (brightAnchor - darkAnchor)
+            val inkRange = NORMALIZED_PAPER_WHITE - NORMALIZED_INK_BLACK
+            val out = FloatArray(total)
+            for (i in 0 until total) {
+                val t = ((grayPixels[i] - darkAnchor) * invSpan).coerceIn(0f, 1f)
+                out[i] = NORMALIZED_PAPER_WHITE - t * inkRange
+            }
+            return out
+        }
+
+        val dynamicSpan = p98 - p2
+        if (
+            bgLum >= LIGHT_ON_DARK_MAX_BG_LUM &&
+            dynamicSpan in LOW_CONTRAST_LIGHT_BG_MIN_SPAN..LOW_CONTRAST_LIGHT_BG_MAX_SPAN
+        ) {
+            val invSpan = 255f / max(1f, dynamicSpan)
+            val out = FloatArray(total)
+            for (i in 0 until total) {
+                out[i] = ((grayPixels[i] - p2) * invSpan).coerceIn(0f, 255f)
+            }
+            return out
+        }
+
+        return grayPixels
+    }
+
+    private fun percentileFromHistogram(hist: IntArray, totalCount: Int, fraction: Float): Float {
+        if (totalCount <= 0) return 255f
+        val target = (totalCount * fraction).roundToInt().coerceIn(1, totalCount)
+        var acc = 0
+        for (bin in 0..255) {
+            acc += hist[bin]
+            if (acc >= target) return bin.toFloat()
+        }
+        return 255f
     }
 
     private fun toGrayscale255(value: Float, isNormalizedSigned: Boolean): Float {

@@ -81,6 +81,7 @@ class OnnxMangaOcrEngine(
         val acceptedText: String,
         val avgTokenProb: Float,
         val rejectedAsHallucination: Boolean,
+        val resolvedIsVertical: Boolean,
         val skippedBlankMetrics: MangaOcrPostProcessor.InkContrastMetrics? = null,
     )
 
@@ -152,6 +153,7 @@ class OnnxMangaOcrEngine(
                 }
                 results.add(
                     block.copy(
+                        isVertical = outcome.resolvedIsVertical,
                         originalText = outcome.acceptedText,
                         ocrConfidence = outcome.avgTokenProb,
                     ),
@@ -279,6 +281,7 @@ class OnnxMangaOcrEngine(
             acceptedText = "",
             avgTokenProb = 0f,
             rejectedAsHallucination = false,
+            resolvedIsVertical = block.isVertical,
         )
         val cropRect = computePaddedCropRect(fullBitmap.width, fullBitmap.height, block) ?: return emptyOutcome
         val grayPixels224 = cropToGrayscale224(fullBitmap, cropRect) ?: return emptyOutcome
@@ -301,9 +304,10 @@ class OnnxMangaOcrEngine(
             acceptedText = if (firstRejected) "" else firstRaw.decodedText,
             avgTokenProb = firstRaw.avgTokenProb,
             rejectedAsHallucination = firstRejected,
+            resolvedIsVertical = block.isVertical,
         )
 
-        val shouldTrySplit = MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+        val canInspectSplit = MangaOcrColumnSplitter.canInspectForMultiBandSplit(
             cropWidth = cropRect.width,
             cropHeight = cropRect.height,
             firstPassRawLength = firstRaw.decodedText.length,
@@ -311,7 +315,7 @@ class OnnxMangaOcrEngine(
             firstPassRejectedAsHallucination = firstRejected,
             detScore = block.confidence,
         )
-        if (!shouldTrySplit) {
+        if (!canInspectSplit) {
             return firstOutcome
         }
 
@@ -323,7 +327,17 @@ class OnnxMangaOcrEngine(
             isVertical = block.isVertical,
         ) ?: return firstOutcome
 
-        if (splitPlan.slices.size < 2) {
+        val shouldTrySplit = splitPlan.slices.size >= 2 &&
+            MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+                cropWidth = cropRect.width,
+                cropHeight = cropRect.height,
+                firstPassRawLength = firstRaw.decodedText.length,
+                firstPassAvgProb = firstRaw.avgTokenProb,
+                firstPassRejectedAsHallucination = firstRejected,
+                detScore = block.confidence,
+                detectedBands = splitPlan.detectedBands,
+            )
+        if (!shouldTrySplit) {
             return firstOutcome
         }
 
@@ -374,11 +388,18 @@ class OnnxMangaOcrEngine(
             splitText = splitText,
             splitAvgProb = splitProb,
             splitRejectedAsHallucination = splitRejected,
+            detectedBands = splitPlan.detectedBands,
         )
         if (!acceptedSplit) {
             return firstOutcome
         }
 
+        val resolvedVertical = when (splitPlan.axis) {
+            MangaOcrColumnSplitter.SplitAxis.HORIZONTAL_LINES_TTB ->
+                if (splitPlan.detectedBands >= MangaOcrColumnSplitter.MIN_MULTIBAND_COUNT) false else block.isVertical
+            MangaOcrColumnSplitter.SplitAxis.VERTICAL_COLUMNS_RTL ->
+                if (splitPlan.detectedBands >= MangaOcrColumnSplitter.MIN_MULTIBAND_COUNT) true else block.isVertical
+        }
         val axisLabel = when (splitPlan.axis) {
             MangaOcrColumnSplitter.SplitAxis.VERTICAL_COLUMNS_RTL -> "vertical"
             MangaOcrColumnSplitter.SplitAxis.HORIZONTAL_LINES_TTB -> "horizontal"
@@ -386,7 +407,8 @@ class OnnxMangaOcrEngine(
         val oldProbFmt = String.format(Locale.US, "%.2f", firstRaw.avgTokenProb)
         val newProbFmt = String.format(Locale.US, "%.2f", splitProb)
         debugLogger.info(STAGE) {
-            "Split re-OCR block #${block.id} into ${splitPlan.slices.size} $axisLabel slices: " +
+            "Split re-OCR block #${block.id} into ${splitPlan.slices.size} $axisLabel slices " +
+                "(bands=${splitPlan.detectedBands}): " +
                 "ocr $oldProbFmt -> $newProbFmt (len ${firstRaw.decodedText.length} -> ${splitText.length})"
         }
 
@@ -395,6 +417,7 @@ class OnnxMangaOcrEngine(
             acceptedText = splitText,
             avgTokenProb = splitProb,
             rejectedAsHallucination = false,
+            resolvedIsVertical = resolvedVertical,
         )
     }
 
@@ -413,7 +436,12 @@ class OnnxMangaOcrEngine(
         if (!inkMetrics.hasSufficientContrast) {
             return emptyResult.copy(skippedBlankMetrics = inkMetrics)
         }
-        val croppedBuffer = grayscale224ToPlanarRgbBuffer(grayPixels224)
+        val normalizedGray224 = MangaOcrPostProcessor.normalizeGrayscaleForOcr(
+            grayPixels = grayPixels224,
+            width = INPUT_SIZE,
+            height = INPUT_SIZE,
+        )
+        val croppedBuffer = grayscale224ToPlanarRgbBuffer(normalizedGray224)
         val imageShape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
 
         var encoderHiddenTensor: OnnxTensor? = null

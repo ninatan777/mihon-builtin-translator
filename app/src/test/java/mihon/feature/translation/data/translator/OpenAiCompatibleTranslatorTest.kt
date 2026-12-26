@@ -561,4 +561,66 @@ class OpenAiCompatibleTranslatorTest {
             filterAttempts shouldBe 1
             filterFail.error.shouldBeInstanceOf<TranslationFailure.ContentFiltered>()
         }
+
+    @Test
+    fun `includes OCR-aware prompt guidance extracts balanced JSON past stray bracket prose and logs raw snippet`() =
+        runTest {
+            var capturedRequestBody = ""
+            val wrappedTranslator = translatorWithInterceptor { req ->
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                capturedRequestBody = buf.readUtf8()
+                // Stray prose containing [brackets] before and after the JSON object
+                val messyContent =
+                    "Note [OCR corrected]: {\"translations\":[{\"id\":1,\"text\":\"早安，学长！\"}]} (fixed [1] typo)"
+                val escapedContent = messyContent.replace("\"", "\\\"")
+                jsonResponse(
+                    req,
+                    200,
+                    """{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"$escapedContent"}}]}""",
+                )
+            }
+
+            val ok = wrappedTranslator.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            ok.translations[1] shouldBe "早安，学长！"
+            capturedRequestBody shouldContain "automated manga OCR"
+            capturedRequestBody shouldContain "never emit placeholder"
+
+            // Unescaped ASCII quotes inside Chinese translation values (e.g. "零NG" or ""玛·洛布"") auto-repair cleanly
+            val unescapedQuotesRaw =
+                """{"translations":[{"id":1,"text":"成为"零NG"的妻子"},{"id":2,"text":""玛·洛布""}]}"""
+            val parsedUnescaped = CloudTranslationProtocol.parseCompletionResponse(
+                responseBody = Json.encodeToString(
+                    CloudTranslationProtocol.ChatCompletionResponse(
+                        model = "deepseek-chat",
+                        choices = listOf(
+                            CloudTranslationProtocol.ChatCompletionResponse.Choice(
+                                message = CloudTranslationProtocol.ChatMessage(
+                                    role = "assistant",
+                                    content = unescapedQuotesRaw,
+                                ),
+                                finishReason = "stop",
+                            ),
+                        ),
+                    ),
+                ),
+                expectedIds = setOf(1, 2),
+                engineLabel = "deepseek-chat",
+            ).shouldBeInstanceOf<TranslationBatchResult.Success>()
+            parsedUnescaped.translations[1] shouldBe """成为"零NG"的妻子"""
+            parsedUnescaped.translations[2] shouldBe """"玛·洛布""""
+
+            // Malformed non-JSON includes short raw snippet in ParseError message for instant diagnosis
+            val brokenBody =
+                """{"model":"deepseek-chat","choices":[{"finish_reason":"stop",""" +
+                    """"message":{"role":"assistant","content":"BROKEN_NON_JSON_OUTPUT_MARKER"}}]}"""
+            val brokenTranslator = translatorWithInterceptor { req ->
+                jsonResponse(req, 200, brokenBody)
+            }
+            val parseFailure = brokenTranslator.translatePage(sampleBlocks().take(1), TranslationContext())
+                .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+                .error.shouldBeInstanceOf<TranslationFailure.ParseError>()
+            parseFailure.message shouldContain "BROKEN_NON_JSON_OUTPUT_MARKER"
+        }
 }

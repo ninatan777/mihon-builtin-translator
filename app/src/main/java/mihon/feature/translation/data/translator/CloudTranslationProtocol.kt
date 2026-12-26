@@ -201,6 +201,17 @@ object CloudTranslationProtocol {
             append(context.targetLang)
             append(". ")
             append(styleInstruction)
+            append(
+                " Input blocks come from automated manga OCR and may contain occasional visually similar " +
+                    "Kanji/kana misreads (e.g. タ/夕, 味/妹, 例/姉) or missing line-break punctuation; " +
+                    "cross-reference all blocks on the page and any glossary/context to infer the intended " +
+                    "Japanese meaning and keep character and family names consistent across every block.",
+            )
+            append(
+                " Translate the complete meaning directly—never emit placeholder '……' for uncertain words " +
+                    "unless the Japanese source actually contains an ellipsis, and omit inline Japanese " +
+                    "furigana/pronunciation parentheses attached to Kanji names instead of copying raw kana.",
+            )
             if (context.previousPagesContext.isNotEmpty()) {
                 append(" If previous_pages_context is present, use it only as read-only reference ")
                 append("to keep pronouns, terminology, and speaker tone consistent; do not include it in output.")
@@ -331,36 +342,62 @@ object CloudTranslationProtocol {
             )
         }
 
-        val unwrapped = stripMarkdownCodeFences(rawContent)
-        val element = try {
-            json.parseToJsonElement(unwrapped)
-        } catch (e: Exception) {
+        val candidates = extractCandidateJsonPayloads(rawContent)
+        var parsedAnyJson = false
+        var lastParseError: Exception? = null
+        var mapped: Map<Int, String> = emptyMap()
+
+        for (candidate in candidates) {
+            val element = try {
+                json.parseToJsonElement(candidate)
+            } catch (e: Exception) {
+                lastParseError = e
+                continue
+            }
+            parsedAnyJson = true
+            val extracted = extractTranslationMap(element)
+            if (extracted.isNotEmpty()) {
+                mapped = extracted
+                break
+            }
+        }
+
+        if (!parsedAnyJson) {
             if (isRefusalText(rawContent)) {
                 return TranslationBatchResult.Failure(
                     TranslationFailure.ContentFiltered("Provider refused to translate content"),
                 )
             }
+            val snippet = summarizeRawSnippet(rawContent)
             return TranslationBatchResult.Failure(
-                TranslationFailure.ParseError("Failed to parse model translation JSON", e),
+                TranslationFailure.ParseError(
+                    message = "Failed to parse model translation JSON (raw: $snippet)",
+                    cause = lastParseError,
+                ),
             )
         }
 
-        val mapped = extractTranslationMap(element)
         if (mapped.isEmpty()) {
             if (isRefusalText(rawContent)) {
                 return TranslationBatchResult.Failure(
                     TranslationFailure.ContentFiltered("Provider refused to translate content"),
                 )
             }
+            val snippet = summarizeRawSnippet(rawContent)
             return TranslationBatchResult.Failure(
-                TranslationFailure.ParseError("Translation JSON did not contain valid id mappings"),
+                TranslationFailure.ParseError(
+                    "Translation JSON did not contain valid id mappings (raw: $snippet)",
+                ),
             )
         }
 
         val filtered = mapped.filterKeys { it in expectedIds }
         if (filtered.isEmpty()) {
+            val snippet = summarizeRawSnippet(rawContent)
             return TranslationBatchResult.Failure(
-                TranslationFailure.ParseError("Translated block IDs did not match requested blocks"),
+                TranslationFailure.ParseError(
+                    "Translated block IDs did not match requested blocks (raw: $snippet)",
+                ),
             )
         }
 
@@ -424,14 +461,179 @@ object CloudTranslationProtocol {
         val fenceRegex = Regex("```(?:json|JSON)?\\s*([\\s\\S]*?)\\s*```")
         val match = fenceRegex.find(trimmed)
         if (match != null) {
-            return match.groupValues[1].trim()
+            val fenced = match.groupValues[1].trim()
+            if (fenced.isNotEmpty()) return fenced
         }
-        val firstBrace = trimmed.indexOfFirst { it == '{' || it == '[' }
-        val lastBrace = trimmed.indexOfLast { it == '}' || it == ']' }
-        if (firstBrace >= 0 && lastBrace > firstBrace) {
-            return trimmed.substring(firstBrace, lastBrace + 1)
-        }
+        findOutermostBalancedJsonObject(trimmed)?.let { return it }
+        findOutermostBalancedJsonArray(trimmed)?.let { return it }
         return trimmed
+    }
+
+    internal fun extractCandidateJsonPayloads(raw: String): List<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val candidates = LinkedHashSet<String>(6)
+        val stripped = stripMarkdownCodeFences(trimmed)
+        candidates.add(stripped)
+        candidates.add(repairUnescapedInnerQuotes(stripped))
+        findOutermostBalancedJsonObject(trimmed)?.let { outer ->
+            candidates.add(outer)
+            candidates.add(repairUnescapedInnerQuotes(outer))
+        }
+        val repairedFull = repairUnescapedInnerQuotes(trimmed)
+        findOutermostBalancedJsonObject(repairedFull)?.let(candidates::add)
+        findOutermostBalancedJsonArray(trimmed)?.let { arr ->
+            candidates.add(arr)
+            candidates.add(repairUnescapedInnerQuotes(arr))
+        }
+        candidates.add(trimmed)
+        return candidates.toList()
+    }
+
+    /**
+     * Repairs unescaped ASCII double quotes and literal newlines emitted inside JSON string values
+     * by LLMs (e.g. `"text":"成为"零NG"的妻子"` or `"text":""玛·洛布""`), while leaving valid JSON
+     * (including empty strings `""`) untouched.
+     */
+    internal fun repairUnescapedInnerQuotes(input: String): String {
+        if (input.isEmpty()) return input
+        val sb = StringBuilder(input.length + 16)
+        var inString = false
+        var escaped = false
+
+        for (i in input.indices) {
+            val ch = input[i]
+            if (!inString) {
+                sb.append(ch)
+                if (ch == '"') {
+                    inString = true
+                }
+                continue
+            }
+
+            if (escaped) {
+                sb.append(ch)
+                escaped = false
+                continue
+            }
+
+            when (ch) {
+                '\\' -> {
+                    sb.append(ch)
+                    escaped = true
+                }
+                '\r' -> Unit
+                '\n' -> sb.append("\\n")
+                '"' -> {
+                    if (isLikelyJsonStringClosingQuote(input, i)) {
+                        sb.append('"')
+                        inString = false
+                    } else {
+                        sb.append("\\\"")
+                    }
+                }
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun isLikelyJsonStringClosingQuote(text: String, quoteIndex: Int): Boolean {
+        var j = quoteIndex + 1
+        while (j < text.length && text[j].isWhitespace()) {
+            j++
+        }
+        if (j >= text.length) return true
+        return when (text[j]) {
+            ':', '}', ']' -> true
+            ',' -> {
+                var k = j + 1
+                while (k < text.length && text[k].isWhitespace()) {
+                    k++
+                }
+                if (k >= text.length) {
+                    true
+                } else {
+                    val afterComma = text[k]
+                    afterComma == '"' || afterComma == '{' || afterComma == '[' ||
+                        afterComma == '}' || afterComma == ']' ||
+                        afterComma in '0'..'9' || afterComma == '-'
+                }
+            }
+            else -> false
+        }
+    }
+
+    private fun findOutermostBalancedJsonObject(text: String): String? {
+        val firstObj = text.indexOf('{')
+        if (firstObj < 0) return null
+        val lastObj = text.lastIndexOf('}')
+        if (lastObj <= firstObj) return null
+        val outerSlice = text.substring(firstObj, lastObj + 1)
+        return findFirstBalancedBlock(outerSlice, '{', '}') ?: outerSlice
+    }
+
+    private fun findOutermostBalancedJsonArray(text: String): String? {
+        val firstArr = text.indexOf('[')
+        if (firstArr < 0) return null
+        val lastArr = text.lastIndexOf(']')
+        if (lastArr <= firstArr) return null
+        return findFirstBalancedBlock(text.substring(firstArr, lastArr + 1), '[', ']')
+    }
+
+    private fun findFirstBalancedBlock(
+        slice: String,
+        openChar: Char,
+        closeChar: Char,
+    ): String? {
+        var depth = 0
+        var startIdx = -1
+        var inString = false
+        var escaped = false
+
+        for (i in slice.indices) {
+            val ch = slice[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (inString) {
+                when (ch) {
+                    '\\' -> escaped = true
+                    '"' -> inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                openChar -> {
+                    if (depth == 0) startIdx = i
+                    depth++
+                }
+                closeChar -> {
+                    if (depth > 0) {
+                        depth--
+                        if (depth == 0 && startIdx >= 0) {
+                            return slice.substring(startIdx, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun summarizeRawSnippet(raw: String, maxChars: Int = 180): String {
+        val singleLine = raw
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (singleLine.length <= maxChars) {
+            singleLine
+        } else {
+            "${singleLine.take(maxChars)}…"
+        }
     }
 
     fun isContentFilterIndicator(body: String): Boolean {

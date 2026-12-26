@@ -883,7 +883,7 @@ internal object TypesetterInpainter {
 
         val lumIntegral = buildLuminanceIntegral(lum, roiW, roiH)
         val globalBgLum = estimateMedianBackgroundLuminance(lum, roiW, roiH, rx0, ry0, rx1, ry1)
-        val protectedBorderMask = detectStructuralPanelBorders(lum, roiW, roiH)
+        val protectedBorderMask = detectStructuralPanelBorders(lum, roiW, roiH, globalBgLum)
 
         // 1. Segment candidate ink pixels vs local non-ink background inside rect (+2px margin).
         val sx0 = (rx0 - 3).coerceAtLeast(0)
@@ -895,6 +895,7 @@ internal object TypesetterInpainter {
         val rawCandidateMask = BooleanArray(roiArea)
         val detectDarkStrokes = globalBgLum >= 95f
         val detectBrightStrokes = globalBgLum < 130f
+        val isDarkBgScene = globalBgLum < 110f
 
         for (y in sy0 until sy1) {
             val rowOffset = y * roiW
@@ -909,8 +910,13 @@ internal object TypesetterInpainter {
                         (pLum <= 55f && localMean >= 80f)
                     )
                 val isBrightInk = detectBrightStrokes && (
-                    pLum >= max(160f, localMean + 28f) ||
-                        (pLum >= 205f && localMean <= 165f)
+                    if (isDarkBgScene) {
+                        pLum >= max(globalBgLum + 20f, localMean + 16f) ||
+                            pLum >= globalBgLum + 32f
+                    } else {
+                        pLum >= max(160f, localMean + 28f) ||
+                            (pLum >= 205f && localMean <= 165f)
+                    }
                     )
                 if (isDarkInk || isBrightInk) {
                     rawCandidateMask[idx] = true
@@ -975,9 +981,39 @@ internal object TypesetterInpainter {
                 absorbWhiteHalo = false,
             )
         }
+        if (isDarkBgScene) {
+            absorbBrightStrokeFringesOnDarkBg(
+                strokeMask = strokeMask,
+                protectedBorderMask = protectedBorderMask,
+                lum = lum,
+                globalBgLum = globalBgLum,
+                roiW = roiW,
+                roiH = roiH,
+                bx0 = haloBoxX0,
+                by0 = haloBoxY0,
+                bx1 = haloBoxX1,
+                by1 = haloBoxY1,
+                steps = 3,
+            )
+        } else if (globalBgLum >= 220f) {
+            absorbDarkStrokeFringesOnBrightBg(
+                strokeMask = strokeMask,
+                protectedBorderMask = protectedBorderMask,
+                lum = lum,
+                globalBgLum = globalBgLum,
+                roiW = roiW,
+                roiH = roiH,
+                bx0 = haloBoxX0,
+                by0 = haloBoxY0,
+                bx1 = haloBoxX1,
+                by1 = haloBoxY1,
+                steps = 3,
+            )
+        }
 
         // 4. Dilate 2-4px to erase anti-aliased stroke fringes while keeping protected panel borders untouched.
-        val dilationRadius = ((min(rectW, rectH) * 0.026f).roundToInt()).coerceIn(2, 4)
+        val baseDilation = ((min(rectW, rectH) * 0.026f).roundToInt()).coerceIn(2, 4)
+        val dilationRadius = if (isDarkBgScene) max(3, baseDilation) else baseDilation
         val finalMask = dilateStrokeMask(
             strokeMask = strokeMask,
             protectedBorderMask = protectedBorderMask,
@@ -1022,9 +1058,13 @@ internal object TypesetterInpainter {
         lum: FloatArray,
         roiW: Int,
         roiH: Int,
+        globalBgLum: Float,
     ): BooleanArray {
         val protected = BooleanArray(roiW * roiH)
-        val darkThreshold = 82f
+        // Only treat runs significantly darker than the background as structural black panel borders;
+        // on dark-gray scenes (e.g. #3A3A3A bgLum=58), the background itself must never be locked as a border.
+        val darkThreshold = min(82f, globalBgLum - 22f)
+        if (darkThreshold < 8f) return protected
         val minVerticalLen = max(10, (roiH * 0.45f).roundToInt())
         val maxVerticalThick = max(10, roiW / 6)
 
@@ -1273,6 +1313,98 @@ internal object TypesetterInpainter {
                 }
             }
             frontier = nextFrontier
+        }
+    }
+
+    private fun absorbBrightStrokeFringesOnDarkBg(
+        strokeMask: BooleanArray,
+        protectedBorderMask: BooleanArray,
+        lum: FloatArray,
+        globalBgLum: Float,
+        roiW: Int,
+        roiH: Int,
+        bx0: Int,
+        by0: Int,
+        bx1: Int,
+        by1: Int,
+        steps: Int,
+    ) {
+        val fringeFloor = globalBgLum + 8f
+        var frontier = ArrayList<Int>()
+        for (y in by0 until by1) {
+            val rowOffset = y * roiW
+            for (x in bx0 until bx1) {
+                val idx = rowOffset + x
+                if (strokeMask[idx]) {
+                    frontier.add(idx)
+                }
+            }
+        }
+        repeat(steps) {
+            if (frontier.isEmpty()) return
+            val next = ArrayList<Int>()
+            for (cur in frontier) {
+                val x = cur % roiW
+                val y = cur / roiW
+                for (d in 0 until 8) {
+                    val nx = x + DX8[d]
+                    val ny = y + DY8[d]
+                    if (nx !in bx0 until bx1 || ny !in by0 until by1) continue
+                    val nIdx = ny * roiW + nx
+                    if (strokeMask[nIdx] || protectedBorderMask[nIdx]) continue
+                    if (lum[nIdx] >= fringeFloor) {
+                        strokeMask[nIdx] = true
+                        next.add(nIdx)
+                    }
+                }
+            }
+            frontier = next
+        }
+    }
+
+    private fun absorbDarkStrokeFringesOnBrightBg(
+        strokeMask: BooleanArray,
+        protectedBorderMask: BooleanArray,
+        lum: FloatArray,
+        globalBgLum: Float,
+        roiW: Int,
+        roiH: Int,
+        bx0: Int,
+        by0: Int,
+        bx1: Int,
+        by1: Int,
+        steps: Int,
+    ) {
+        val fringeCeiling = globalBgLum - 8f
+        var frontier = ArrayList<Int>()
+        for (y in by0 until by1) {
+            val rowOffset = y * roiW
+            for (x in bx0 until bx1) {
+                val idx = rowOffset + x
+                if (strokeMask[idx]) {
+                    frontier.add(idx)
+                }
+            }
+        }
+        repeat(steps) {
+            if (frontier.isEmpty()) return
+            val next = ArrayList<Int>()
+            for (cur in frontier) {
+                val x = cur % roiW
+                val y = cur / roiW
+                for (d in 0 until 8) {
+                    val nx = x + DX8[d]
+                    val ny = y + DY8[d]
+                    if (nx !in bx0 until bx1 || ny !in by0 until by1) continue
+                    val nIdx = ny * roiW + nx
+                    if (strokeMask[nIdx] || protectedBorderMask[nIdx]) continue
+                    if (lum[nIdx] <= fringeCeiling) {
+                        strokeMask[nIdx] = true
+                        next.add(nIdx)
+                    }
+                }
+            }
+            frontier = next
         }
     }
 

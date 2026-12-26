@@ -253,4 +253,128 @@ class MangaOcrColumnSplitterTest {
             splitRejectedAsHallucination = false,
         ) shouldBe false
     }
+
+    @Test
+    fun `projection-guided splitter slices square 6-line white-on-dark-gray bios horizontally into 3 bands`() {
+        // Mirrors P3 character bio box (162x150 white text on #3A3A3A dark gray = lum 58)
+        val cropW = 162
+        val cropH = 150
+        val gray = FloatArray(cropW * cropH) { 58f }
+
+        val sixLineRanges = listOf(
+            12..23,
+            34..45,
+            56..67,
+            78..89,
+            100..111,
+            122..133,
+        )
+        for ((lineIdx, yRange) in sixLineRanges.withIndex()) {
+            val lineEndX = if (lineIdx == 5) 108 else (cropW - 14)
+            for (x in 14 until lineEndX) {
+                // Misaligned inter-character gaps across lines so vertical X projection has 0 full-height gutters
+                if ((x + lineIdx * 5) % 13 == 0) continue
+                for (y in yRange) {
+                    gray[y * cropW + x] = 234f
+                }
+            }
+        }
+
+        // Even on a near-square 162x150 crop (where 150 >= 162 * 0.72), projection picks HORIZONTAL_LINES_TTB!
+        val plan = MangaOcrColumnSplitter.planSplit(
+            grayPixels = gray,
+            cropW = cropW,
+            cropH = cropH,
+            isVertical = false,
+        )
+        plan shouldNotBe null
+        val resolved = plan!!
+        resolved.axis shouldBe SplitAxis.HORIZONTAL_LINES_TTB
+        resolved.detectedBands shouldBe 6
+        resolved.slices shouldHaveSize 3
+
+        // Top-to-bottom ordering across 3 balanced 2-line horizontal strips
+        resolved.slices[0].top shouldBe 0
+        resolved.slices[2].bottom shouldBe cropH
+        resolved.slices[0].top shouldBeLessThan resolved.slices[1].top
+        resolved.slices[1].top shouldBeLessThan resolved.slices[2].top
+
+        // Multi-band (>=4 lines) gate triggers on 162x150 (area 24,300 >= 14,000) when prob=0.91 < 0.96,
+        // while keeping 2-line ordinary bubbles at false!
+        MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+            cropWidth = cropW,
+            cropHeight = cropH,
+            firstPassRawLength = 42,
+            firstPassAvgProb = 0.91f,
+            firstPassRejectedAsHallucination = false,
+            detScore = 0.94f,
+            detectedBands = 6,
+        ) shouldBe true
+
+        MangaOcrColumnSplitter.shouldAttemptSplitReOcr(
+            cropWidth = cropW,
+            cropHeight = cropH,
+            firstPassRawLength = 42,
+            firstPassAvgProb = 0.91f,
+            firstPassRejectedAsHallucination = false,
+            detScore = 0.94f,
+            detectedBands = 2,
+        ) shouldBe false
+    }
+
+    @Test
+    fun `tall 5-column vertical recap segments each RTL column at inter-character gaps and pads narrow slices`() {
+        // Mirrors P4 5-column vertical narration (290x850, height >= 480 and >= 2.0 * width)
+        val cropW = 290
+        val cropH = 850
+        val gray = FloatArray(cropW * cropH) { 252f }
+
+        val columns = listOf(
+            24..50,
+            78..104,
+            132..158,
+            186..212,
+            240..266,
+        )
+        for ((colIdx, xRange) in columns.withIndex()) {
+            // Leftmost column (#0) is a short trailing tail ("あった。"); other 4 columns span top-to-bottom
+            val colEndY = if (colIdx == 0) 190 else (cropH - 30)
+            var y = 30
+            while (y < colEndY) {
+                val charBottom = (y + 24).coerceAtMost(colEndY)
+                for (cy in y until charBottom) {
+                    for (x in xRange) {
+                        gray[cy * cropW + x] = 16f
+                    }
+                }
+                // 9px clean horizontal inter-character gap
+                y += 33
+            }
+        }
+
+        val plan = MangaOcrColumnSplitter.planSplit(
+            grayPixels = gray,
+            cropW = cropW,
+            cropH = cropH,
+            isVertical = true,
+        )
+        plan shouldNotBe null
+        val resolved = plan!!
+        resolved.axis shouldBe SplitAxis.VERTICAL_COLUMNS_RTL
+        resolved.detectedBands shouldBe 5
+        // 4 full-height columns * 2 vertical segments + 1 short leftmost column = 9 ordered slices
+        resolved.slices shouldHaveSize 9
+
+        // First two slices belong to rightmost column (top half then bottom half)
+        resolved.slices[0].left shouldBe resolved.slices[1].left
+        resolved.slices[0].top shouldBeLessThan resolved.slices[1].top
+        // Last slice is the short leftmost column
+        resolved.slices.last().left shouldBe 0
+        resolved.slices.last().height shouldBeLessThan 260
+
+        // Narrow slice resized to 224x224 receives clean white left/right margins and passes ink contrast
+        val first224 = MangaOcrColumnSplitter.extractSliceGrayscale224(gray, cropW, cropH, resolved.slices[0])
+        MangaOcrPostProcessor.hasSufficientInkContrast(first224) shouldBe true
+        first224[112 * 224 + 2].toInt() shouldBeGreaterThan 240
+    }
 }

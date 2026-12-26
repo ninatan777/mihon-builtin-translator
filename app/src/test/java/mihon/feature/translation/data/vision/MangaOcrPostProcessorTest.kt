@@ -1,7 +1,10 @@
 package mihon.feature.translation.data.vision
 
 import io.kotest.matchers.floats.shouldBeGreaterThan
+import io.kotest.matchers.floats.shouldBeGreaterThanOrEqual
+import io.kotest.matchers.floats.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeSameInstanceAs
 import org.junit.jupiter.api.Test
 
 class MangaOcrPostProcessorTest {
@@ -294,7 +297,17 @@ class MangaOcrPostProcessorTest {
             detScore = 0.82f,
         ) shouldBe false
 
-        // 3) Low/medium detScore (< 0.80) keeps strict 0.88 threshold so curtain/border gibberish stays blocked
+        // 3) detScore in 0.75..0.80 on large box (>= 25,000) relaxes to 0.80 (rescues P4 det=0.79, ocr=0.87!)
+        MangaOcrPostProcessor.isLikelyHallucination(
+            text = narration74Chars,
+            avgTokenProb = 0.87f,
+            isFreeText = true,
+            boxWidth = 259f,
+            boxHeight = 774f,
+            detScore = 0.79f,
+        ) shouldBe false
+
+        // Below 0.75 keeps strict 0.88 threshold so curtain/border gibberish stays blocked
         MangaOcrPostProcessor.isLikelyHallucination(
             text = narration74Chars,
             avgTokenProb = 0.85f,
@@ -313,5 +326,47 @@ class MangaOcrPostProcessorTest {
             boxHeight = 60f,
             detScore = 0.92f,
         ) shouldBe true
+    }
+
+    @Test
+    fun `normalizeGrayscaleForOcr auto-inverts light-on-dark stretches low-contrast and keeps normal untouched`() {
+        val w = 224
+        val h = 224
+        val area = w * h
+
+        // 1) White text (236) on #3A3A3A dark gray background (58) -> inverted to ~8 black ink on ~248 white paper
+        val darkGrayBio = FloatArray(area) { idx ->
+            val x = idx % w
+            val y = idx / h
+            val isWhiteStroke = x in 36..188 && y in 40..184 && (y % 24 in 0..7) && (x % 9 != 0)
+            if (isWhiteStroke) 236f else 58f
+        }
+        val inverted = MangaOcrPostProcessor.normalizeGrayscaleForOcr(darkGrayBio, w, h)
+        // Outer dark-gray background pixel becomes ~248 white paper
+        inverted[5 * w + 5] shouldBeGreaterThanOrEqual 244f
+        inverted[5 * w + 5] shouldBeLessThanOrEqual 250f
+        // Bright white glyph pixel (y=48 -> 48 % 24 == 0, x=50 -> 50 % 9 != 0) becomes ~8 black ink
+        inverted[48 * w + 50] shouldBeGreaterThanOrEqual 6f
+        inverted[48 * w + 50] shouldBeLessThanOrEqual 14f
+
+        // 2) Faded low-contrast dark-on-light scan (ink=85, bg=195, span=110 in 20..175) -> stretched to [0..255]
+        val fadedLight = FloatArray(area) { idx ->
+            val x = idx % w
+            val y = idx / h
+            val isFadedInk = x in 50..170 && y in 50..170 && ((x + y) % 7 == 0)
+            if (isFadedInk) 85f else 195f
+        }
+        val stretched = MangaOcrPostProcessor.normalizeGrayscaleForOcr(fadedLight, w, h)
+        stretched[5 * w + 5] shouldBeGreaterThanOrEqual 250f
+        stretched[60 * w + 66] shouldBeLessThanOrEqual 10f
+
+        // 3) Normal high-contrast black-on-white (ink=14, bg=250, span=236 > 175) -> untouched reference
+        val crispNormal = FloatArray(area) { idx ->
+            val x = idx % w
+            val y = idx / h
+            if (x in 50..170 && y in 50..170 && (x % 6 == 0)) 14f else 250f
+        }
+        val untouched = MangaOcrPostProcessor.normalizeGrayscaleForOcr(crispNormal, w, h)
+        untouched shouldBeSameInstanceAs crispNormal
     }
 }
