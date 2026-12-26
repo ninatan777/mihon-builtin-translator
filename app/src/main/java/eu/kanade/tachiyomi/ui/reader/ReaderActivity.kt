@@ -177,6 +177,7 @@ import mihon.feature.translation.ui.formatStatusPillUnavailable
 import mihon.feature.translation.ui.requiresTranslationSetup
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Close
+import mihon.icons.materialsymbols.rounded.ContentCopy
 import mihon.icons.materialsymbols.rounded.DeleteSweep
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.pluralStringResource
@@ -385,25 +386,25 @@ class ReaderActivity : BaseActivity() {
                             ),
                     )
 
-                    if (BuildConfig.DEBUG) {
-                        val debugLogEnabled by viewModel.translationPreferences.debugLogEnabled.collectAsState()
-                        val debugOverlayEnabled by
-                            viewModel.translationPreferences.debugLogOverlayEnabled.collectAsState()
-                        if (debugLogEnabled && debugOverlayEnabled) {
-                            val debugEntries by viewModel.translationDebugLogger.entries.collectAsState()
-                            ReaderTranslationDebugOverlay(
-                                entries = debugEntries,
-                                onClear = viewModel.translationDebugLogger::clearLogs,
-                                onClose = { viewModel.translationPreferences.debugLogOverlayEnabled.set(false) },
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .windowInsetsPadding(WindowInsets.navigationBars)
-                                    .padding(
-                                        start = 10.dp,
-                                        bottom = if (state.menuVisible) 172.dp else 28.dp,
-                                    ),
-                            )
-                        }
+                    val debugLogEnabled by viewModel.translationPreferences.debugLogEnabled.collectAsState()
+                    val debugOverlayEnabled by
+                        viewModel.translationPreferences.debugLogOverlayEnabled.collectAsState()
+                    if (debugLogEnabled && debugOverlayEnabled) {
+                        val debugEntries by viewModel.translationDebugLogger.entries.collectAsState()
+                        ReaderTranslationDebugOverlay(
+                            entries = debugEntries,
+                            currentPageNumber = state.currentPage,
+                            onCopyCurrentPageLog = { copyCurrentPageTranslationLog(state.currentPage) },
+                            onClear = viewModel.translationDebugLogger::clearLogs,
+                            onClose = { viewModel.translationPreferences.debugLogOverlayEnabled.set(false) },
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .windowInsetsPadding(WindowInsets.navigationBars)
+                                .padding(
+                                    start = 10.dp,
+                                    bottom = if (state.menuVisible) 172.dp else 28.dp,
+                                ),
+                        )
                     }
                 }
 
@@ -816,6 +817,7 @@ class ReaderActivity : BaseActivity() {
         val verticalNavigatorOnLeft by readerPreferences.verticalNavigatorOnLeft.collectAsState()
         val verticalNavigatorHeight by readerPreferences.verticalNavigatorHeight.collectAsState()
         val autoScroll by readerPreferences.autoScroll.collectAsState()
+        val debugLogEnabled by viewModel.translationPreferences.debugLogEnabled.collectAsState()
 
         ReaderAppBars(
             visible = state.menuVisible,
@@ -901,6 +903,11 @@ class ReaderActivity : BaseActivity() {
                         MR.strings.translation_cache_unprotected_toast
                     },
                 )
+            },
+            onCopyCurrentPageLog = if (debugLogEnabled) {
+                { copyCurrentPageTranslationLog(state.currentPage) }
+            } else {
+                null
             },
             onClickSettings = viewModel::openSettingsDialog,
         )
@@ -1130,6 +1137,41 @@ class ReaderActivity : BaseActivity() {
         val clipboardManager = applicationContext.getSystemService<ClipboardManager>() ?: return
         val clipData = ClipData.newUri(applicationContext.contentResolver, "", uri)
         clipboardManager.setPrimaryClip(clipData)
+    }
+
+    private fun copyCurrentPageTranslationLog(pageNumber: Int) {
+        val resolvedPage = pageNumber.coerceAtLeast(1)
+        val snapshot = viewModel.translationDebugLogger.formatEntriesForPage(
+            pageNumber = resolvedPage,
+            appVersion = BuildConfig.VERSION_NAME,
+        )
+        if (snapshot.text.isBlank() || snapshot.lineCount <= 0) {
+            menuToggleToast?.cancel()
+            menuToggleToast = toast(MR.strings.pref_translation_debug_logs_empty)
+            return
+        }
+        val clipboardManager = applicationContext.getSystemService<ClipboardManager>() ?: return
+        clipboardManager.setPrimaryClip(
+            ClipData.newPlainText("Mihon Translation Page Log", snapshot.text),
+        )
+        menuToggleToast?.cancel()
+        menuToggleToast = if (snapshot.usedSessionFallback) {
+            toast(
+                stringResource(
+                    MR.strings.translation_debug_page_log_copied_fallback,
+                    resolvedPage,
+                    snapshot.lineCount,
+                ),
+            )
+        } else {
+            toast(
+                stringResource(
+                    MR.strings.translation_debug_page_log_copied,
+                    resolvedPage,
+                    snapshot.lineCount,
+                ),
+            )
+        }
     }
 
     /**
@@ -1406,10 +1448,13 @@ private fun CompactPillProgressBar(
 @Composable
 private fun ReaderTranslationDebugOverlay(
     entries: List<TranslationLogEntry>,
+    currentPageNumber: Int,
+    onCopyCurrentPageLog: () -> Unit,
     onClear: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val resolvedPage = currentPageNumber.coerceAtLeast(1)
     val visibleEntries = remember(entries) { entries.takeLast(80) }
     val listState = rememberLazyListState()
 
@@ -1440,7 +1485,38 @@ private fun ReaderTranslationDebugOverlay(
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFFB5C8FF),
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0x334D8BFF),
+                        modifier = Modifier.clickable(onClick = onCopyCurrentPageLog),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = MaterialSymbols.Rounded.ContentCopy,
+                                contentDescription = tachiyomi.presentation.core.i18n.stringResource(
+                                    MR.strings.reader_translation_debug_copy_page,
+                                    resolvedPage,
+                                ),
+                                modifier = Modifier.size(11.dp),
+                                tint = Color(0xFFB5C8FF),
+                            )
+                            Text(
+                                text = "P$resolvedPage",
+                                fontSize = 9.5.sp,
+                                lineHeight = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFFE6E9EF),
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onClear,
                         modifier = Modifier.size(22.dp),

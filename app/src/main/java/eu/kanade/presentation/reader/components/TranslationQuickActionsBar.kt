@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.ContentCopy
 import mihon.icons.materialsymbols.rounded.EditNote
 import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.Security
@@ -48,6 +49,7 @@ fun TranslationQuickActionsBar(
     onRetranslatePage: () -> Unit,
     onToggleCacheProtection: () -> Unit,
     modifier: Modifier = Modifier,
+    onCopyCurrentPageLog: (() -> Unit)? = null,
 ) {
     val horizontalPadding = if (isTabletUi()) 24.dp else 8.dp
     val backgroundColor = MaterialTheme.colorScheme
@@ -120,6 +122,16 @@ fun TranslationQuickActionsBar(
                 highlighted = isCacheProtected,
                 onClick = onToggleCacheProtection,
             )
+
+            if (onCopyCurrentPageLog != null) {
+                QuickActionDivider()
+
+                QuickActionChip(
+                    icon = MaterialSymbols.Rounded.ContentCopy,
+                    label = stringResource(MR.strings.reader_translation_quick_copy_page_log),
+                    onClick = onCopyCurrentPageLog,
+                )
+            }
         }
     }
 }

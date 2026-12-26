@@ -65,7 +65,6 @@ import eu.kanade.presentation.more.settings.screen.SearchableSettings
 import eu.kanade.presentation.more.settings.widget.PrefsHorizontalPadding
 import eu.kanade.presentation.more.settings.widget.PrefsVerticalPadding
 import eu.kanade.presentation.more.settings.widget.TitleFontSize
-import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.util.system.launchOrToast
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
@@ -245,9 +244,7 @@ data object SettingsTranslationScreen : SearchableSettings {
                     getManga = getManga,
                 ),
             )
-            if (BuildConfig.DEBUG) {
-                add(getDebugLogGroup(translationPreferences, debugLogger))
-            }
+            add(getDebugLogGroup(translationPreferences, debugLogger))
         }
     }
 

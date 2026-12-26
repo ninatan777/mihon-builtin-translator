@@ -95,6 +95,7 @@ fun ReaderAppBars(
     onOpenMangaGlossary: () -> Unit = {},
     onRetranslateCurrentPage: () -> Unit = {},
     onToggleTranslationCacheProtection: () -> Unit = {},
+    onCopyCurrentPageLog: (() -> Unit)? = null,
     onClickSettings: () -> Unit,
 ) {
     val backgroundColor = MaterialTheme.colorScheme
@@ -227,6 +228,7 @@ fun ReaderAppBars(
                         onOpenMangaGlossary = onOpenMangaGlossary,
                         onRetranslatePage = onRetranslateCurrentPage,
                         onToggleCacheProtection = onToggleTranslationCacheProtection,
+                        onCopyCurrentPageLog = onCopyCurrentPageLog,
                         modifier = Modifier
                             .align(Alignment.CenterHorizontally)
                             .windowInsetsPadding(navigatorInsets.only(WindowInsetsSides.Horizontal)),

@@ -3,7 +3,6 @@ package mihon.feature.translation.data
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
-import eu.kanade.tachiyomi.BuildConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -110,7 +109,7 @@ class TranslationPreferences(
 
     val debugLogEnabled: Preference<Boolean> = preferenceStore.getBoolean(
         "translation_debug_log_enabled",
-        BuildConfig.DEBUG,
+        false,
     )
 
     val debugLogOverlayEnabled: Preference<Boolean> = preferenceStore.getBoolean(

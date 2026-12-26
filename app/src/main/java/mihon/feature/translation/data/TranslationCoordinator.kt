@@ -453,12 +453,14 @@ class TranslationCoordinator(
         activeDirectTranslations.incrementAndGet()
         cancelIdleVisionUnload()
         try {
-            translatePageDirectInternal(
-                page = page,
-                mangaId = mangaId,
-                mangaTitle = mangaTitle,
-                priorContext = priorContext,
-            )
+            withLogPage(page.number) {
+                translatePageDirectInternal(
+                    page = page,
+                    mangaId = mangaId,
+                    mangaTitle = mangaTitle,
+                    priorContext = priorContext,
+                )
+            }
         } finally {
             if (activeDirectTranslations.decrementAndGet() == 0) {
                 scheduleIdleVisionUnloadIfInactive()
@@ -955,7 +957,9 @@ class TranslationCoordinator(
 
                 val job = launch {
                     try {
-                        processRequest(next)
+                        withLogPage(next.page.number) {
+                            processRequest(next)
+                        }
                     } catch (e: CancellationException) {
                         resetIfInFlight(next.page)
                         throw e
@@ -1477,17 +1481,13 @@ class TranslationCoordinator(
                 return
             }
             val deferred = coordinatorScope.async(dispatcher) {
-                if (!isSessionActive(sessionToken) || isLowRamDevice()) return@async null
-                val entry = runVisionForBlocks(
-                    originalBytes = candidateBytes,
+                runSpeculativeOcrPrefetch(
+                    sessionToken = sessionToken,
+                    candidate = candidate,
+                    candidateBytes = candidateBytes,
                     sfxMode = sfxMode,
-                    bypassChineseSkip = false,
-                    pageNumber = candidate.page.number,
-                    maxPixels = maxSpeculativeImagePixels,
-                ) ?: return@async null
-                if (!isSessionActive(sessionToken)) return@async null
-                putPreparedOcrEntry(preparedKey, entry)
-                entry
+                    preparedKey = preparedKey,
+                )
             }
             inFlightSpeculativeOcr = InFlightSpeculativeOcr(
                 sessionToken = sessionToken,
@@ -1505,6 +1505,31 @@ class TranslationCoordinator(
                 }
             }
         }
+    }
+
+    private suspend fun runSpeculativeOcrPrefetch(
+        sessionToken: Long,
+        candidate: QueuedRequest,
+        candidateBytes: ByteArray,
+        sfxMode: SfxTranslationMode,
+        preparedKey: PreparedOcrKey,
+    ): PreparedOcrEntry? = withLogPage(candidate.page.number) {
+        if (!isSessionActive(sessionToken) || isLowRamDevice()) return@withLogPage null
+        val entry = runVisionForBlocks(
+            originalBytes = candidateBytes,
+            sfxMode = sfxMode,
+            bypassChineseSkip = false,
+            pageNumber = candidate.page.number,
+            maxPixels = maxSpeculativeImagePixels,
+        ) ?: return@withLogPage null
+        if (!isSessionActive(sessionToken)) return@withLogPage null
+        putPreparedOcrEntry(preparedKey, entry)
+        entry
+    }
+
+    private suspend fun <T> withLogPage(pageNumber: Int, block: suspend () -> T): T {
+        val logger = debugLogger ?: return block()
+        return logger.withPageContext(pageNumber, block)
     }
 
     private suspend fun consumeOrAwaitPreparedOcr(

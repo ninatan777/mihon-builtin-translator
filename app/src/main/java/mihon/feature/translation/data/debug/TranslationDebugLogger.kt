@@ -10,12 +10,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.feature.translation.data.TranslationPreferences
 import tachiyomi.core.common.storage.displayablePath
@@ -28,16 +30,16 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Debug-build-only ring-buffered and daily-file logger for the real-time translation pipeline.
+ * Opt-in ring-buffered and daily-file diagnostic logger for the real-time translation pipeline.
  *
- * Strictly no-op when [isDebugBuild] is false or [TranslationPreferences.debugLogEnabled] is disabled,
+ * Strictly no-op when [TranslationPreferences.debugLogEnabled] is disabled (default OFF),
  * and always scrubs API keys or bearer tokens before buffering or writing to disk.
  */
 @SingleIn(AppScope::class)
 class TranslationDebugLogger(
     private val preferences: TranslationPreferences,
     parentScope: CoroutineScope,
-    private val isDebugBuild: Boolean,
+    val isDebugBuild: Boolean = false,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
     private val appendLineToFile: (fileName: String, line: String) -> Unit,
     private val locationInfoProvider: () -> LogLocationInfo,
@@ -67,10 +69,18 @@ class TranslationDebugLogger(
         val path: String,
     )
 
+    data class PageLogSnapshot(
+        val text: String,
+        val lineCount: Int,
+        val usedSessionFallback: Boolean,
+    )
+
     private data class DiskLogWrite(
         val fileName: String,
         val line: String,
     )
+
+    private val activeLogPageNumber = ThreadLocal<Int?>()
 
     private val writerScope = CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + ioDispatcher)
     private val writeChannel = Channel<DiskLogWrite>(
@@ -85,19 +95,24 @@ class TranslationDebugLogger(
     val entries: StateFlow<List<TranslationLogEntry>> = _entries.asStateFlow()
 
     val isActive: Boolean
-        get() = isDebugBuild && preferences.debugLogEnabled.get()
+        get() = preferences.debugLogEnabled.get()
 
     init {
-        if (isDebugBuild) {
-            writerScope.launch {
-                for (item in writeChannel) {
-                    try {
-                        appendLineToFile(item.fileName, item.line)
-                    } catch (e: Exception) {
-                        logcat(LogPriority.WARN, e) { "Translation debug log disk write failed" }
-                    }
+        writerScope.launch {
+            for (item in writeChannel) {
+                try {
+                    appendLineToFile(item.fileName, item.line)
+                } catch (e: Exception) {
+                    logcat(LogPriority.WARN, e) { "Translation debug log disk write failed" }
                 }
             }
+        }
+    }
+
+    suspend fun <T> withPageContext(pageNumber: Int, block: suspend () -> T): T {
+        if (pageNumber <= 0) return block()
+        return withContext(activeLogPageNumber.asContextElement(value = pageNumber)) {
+            block()
         }
     }
 
@@ -125,6 +140,7 @@ class TranslationDebugLogger(
     ) {
         if (!isActive) return
 
+        val resolvedPage = pageNumber ?: activeLogPageNumber.get()
         val rawMessage = message()
         val sanitizedMessage = redactSecrets(rawMessage, preferences.cloudApiKey.get())
         val epochMs = nowEpochMs()
@@ -138,7 +154,7 @@ class TranslationDebugLogger(
             formattedTime = formattedTime,
             level = level,
             stage = stage,
-            pageNumber = pageNumber,
+            pageNumber = resolvedPage,
             message = sanitizedMessage,
         )
 
@@ -169,9 +185,82 @@ class TranslationDebugLogger(
         return _entries.value.joinToString("\n") { it.formatLine() }
     }
 
+    fun formatEntriesForPage(
+        pageNumber: Int,
+        appVersion: String = "",
+    ): PageLogSnapshot {
+        val snapshot = _entries.value
+        if (snapshot.isEmpty()) {
+            return PageLogSnapshot(
+                text = "",
+                lineCount = 0,
+                usedSessionFallback = false,
+            )
+        }
+
+        var sessionStartIndex = snapshot.indexOfLast(::isSessionStartEntry)
+        if (
+            sessionStartIndex > 0 &&
+            snapshot[sessionStartIndex].message.startsWith("Opened reader") &&
+            snapshot[sessionStartIndex - 1].message.startsWith("Began manga session")
+        ) {
+            sessionStartIndex -= 1
+        }
+        val sessionSlice = if (sessionStartIndex >= 0) {
+            snapshot.subList(sessionStartIndex, snapshot.size)
+        } else {
+            snapshot
+        }
+        if (sessionSlice.isEmpty()) {
+            return PageLogSnapshot(
+                text = "",
+                lineCount = 0,
+                usedSessionFallback = false,
+            )
+        }
+
+        val sessionHeaders = sessionSlice.filter(::isSessionStartEntry)
+        val pageEntries = if (pageNumber > 0) {
+            sessionSlice.filter { it.pageNumber == pageNumber }
+        } else {
+            emptyList()
+        }
+
+        val versionLabel = appVersion.trim().ifEmpty { "unknown" }
+        return if (pageEntries.isNotEmpty()) {
+            val combined = (sessionHeaders + pageEntries).distinctBy { it.id }
+            val header = "=== Mihon Translator v$versionLabel | Page P$pageNumber (${pageEntries.size} entries) ==="
+            val formattedBody = combined.joinToString("\n") { it.formatLine() }
+            PageLogSnapshot(
+                text = "$header\n$formattedBody",
+                lineCount = pageEntries.size,
+                usedSessionFallback = false,
+            )
+        } else {
+            val fallbackTail = sessionSlice.takeLast(SESSION_FALLBACK_LINES)
+            val combined = (sessionHeaders + fallbackTail).distinctBy { it.id }
+            val header = "=== Mihon Translator v$versionLabel | Page P$pageNumber " +
+                "(session fallback: ${combined.size} entries) ==="
+            val formattedBody = combined.joinToString("\n") { it.formatLine() }
+            PageLogSnapshot(
+                text = "$header\n$formattedBody",
+                lineCount = combined.size,
+                usedSessionFallback = true,
+            )
+        }
+    }
+
     companion object {
         const val MAX_BUFFER_ENTRIES = 400
+        const val SESSION_FALLBACK_LINES = 40
         private const val DEFAULT_LOG_FOLDER = "translation_logs"
+
+        private fun isSessionStartEntry(entry: TranslationLogEntry): Boolean {
+            val msg = entry.message
+            return msg.startsWith("Began manga session") ||
+                msg.startsWith("Opened reader") ||
+                msg.startsWith("Detected manga switch in coordinator")
+        }
 
         private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
         private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")

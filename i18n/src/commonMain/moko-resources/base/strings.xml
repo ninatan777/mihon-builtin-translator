@@ -1262,7 +1262,7 @@
     <string name="translation_error_local_model_unavailable">Local Sakura-1.5B model is not installed yet (download in Translation Settings)</string>
     <string name="translation_error_http">Request failed (HTTP %1$d)</string>
     <string name="translation_error_unknown">Translation request failed</string>
-    <string name="pref_translation_debug_category">Debug logs (Debug build)</string>
+    <string name="pref_translation_debug_category">Debug &amp; diagnostic logs</string>
     <string name="pref_translation_debug_enable">Enable translation debug logging</string>
     <string name="pref_translation_debug_enable_summary">Record realtime pipeline events and save daily log files (API keys redacted)</string>
     <string name="pref_translation_debug_overlay">Show realtime log overlay in reader</string>
@@ -1328,4 +1328,8 @@
     <string name="translation_status_auth_invalid_action">Invalid Key • Setup</string>
     <string name="translation_status_quota_402_action">No Balance • Setup</string>
     <string name="translation_status_not_found_404_action">Bad Model/URL • Setup</string>
+    <string name="reader_translation_debug_copy_page">Copy P%1$d</string>
+    <string name="reader_translation_quick_copy_page_log">Copy log</string>
+    <string name="translation_debug_page_log_copied">Copied page %1$d translation log (%2$d entries)</string>
+    <string name="translation_debug_page_log_copied_fallback">No entries for page %1$d; copied last %2$d session log entries</string>
 </resources>
