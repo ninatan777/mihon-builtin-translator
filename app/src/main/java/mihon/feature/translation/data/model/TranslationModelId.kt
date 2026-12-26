@@ -1,7 +1,5 @@
 package mihon.feature.translation.data.model
 
-import mihon.feature.translation.data.TranslationPreferences
-
 enum class TranslationModelId(
     val repo: String,
     val remoteFileName: String,
@@ -50,11 +48,12 @@ enum class TranslationModelId(
 
     fun resolveDownloadUrl(mirrorBaseUrl: String): String {
         val normalizedBase = mirrorBaseUrl.trim().trimEnd('/')
-            .ifEmpty { TranslationPreferences.DEFAULT_MODEL_MIRROR_URL }
+            .ifEmpty { DEFAULT_MIRROR_BASE_URL }
         return "$normalizedBase/$repo/resolve/main/$remoteFileName"
     }
 
     companion object {
+        const val DEFAULT_MIRROR_BASE_URL = "https://hf-mirror.com"
         val M2_VISION_MODELS: List<TranslationModelId> = entries.filter { it.isM2VisionModel }
         val TOTAL_M2_SUITE_BYTES: Long = M2_VISION_MODELS.sumOf { it.expectedBytes }
     }

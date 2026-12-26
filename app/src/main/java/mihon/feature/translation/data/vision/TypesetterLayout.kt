@@ -1,19 +1,20 @@
 package mihon.feature.translation.data.vision
 
-import mihon.feature.translation.data.TranslationPreferences
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TextBlock
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Pure JVM layout, punctuation mapping, and color sampling helpers for [CanvasTypesetter].
+ * Pure JVM layout, punctuation mapping, and color sampling helpers for manga typesetting.
  */
 internal object TypesetterLayout {
 
     const val VERTICAL_ASPECT_THRESHOLD = 1.15f
     const val MIN_FONT_SIZE_PX = 10f
     const val MAX_FONT_SIZE_PX = 160f
+    const val MIN_FONT_SCALE = 0.7f
+    const val MAX_FONT_SCALE = 1.5f
     private const val LOW_VARIANCE_THRESHOLD = 950f
     private const val DOMINANT_CLUSTER_MIN_RATIO = 0.62f
     private const val COMFORT_SCALE_RATIO = 0.86f
@@ -327,8 +328,8 @@ internal object TypesetterLayout {
         val usableWidth = (boxWidth * 0.92f).coerceAtLeast(MIN_FONT_SIZE_PX)
         val usableHeight = (boxHeight * 0.92f).coerceAtLeast(MIN_FONT_SIZE_PX)
         val clampedScale = fontScale.coerceIn(
-            TranslationPreferences.MIN_FONT_SCALE,
-            TranslationPreferences.MAX_FONT_SCALE,
+            MIN_FONT_SCALE,
+            MAX_FONT_SCALE,
         )
 
         val upperBound = min(MAX_FONT_SIZE_PX, max(MIN_FONT_SIZE_PX, min(usableWidth, usableHeight)))
