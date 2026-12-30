@@ -55,6 +55,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
   - Fix delay when opening the tracker sheet ([@AntsyLich](https://github.com/AntsyLich))
 
 ### Improved
+- Start translating the current page without waiting for the next image to load.
 - Download the page being read first in online chapters ([@wwww-wwww](https://github.com/wwww-wwww), [@AntsyLich](https://github.com/AntsyLich))
 - Load ahead only in the chapter being read so it loads sooner, and download an adjacent chapter's pages only near it ([@AntsyLich](https://github.com/AntsyLich))
 - Scroll smoothly with the mouse wheel in long strip, instead of jumping with each notch ([@AntsyLich](https://github.com/AntsyLich))
@@ -109,6 +110,8 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - Fix sheets on tablets vanishing at once instead of fading out when closed by tapping outside or going back ([@AntsyLich](https://github.com/AntsyLich))
 - Fix Shikimori login not completing properly ([@MajorTanya](https://github.com/MajorTanya)) ([#4429](https://github.com/mihonapp/mihon/pull/4429))
 - Fix sites opened in WebView seeing a phone when a source, or the default user agent setting, asks for a computer or a tablet ([@Starmania](https://github.com/Starmania))
+- Keep page translation running when you quickly switch to another book.
+- Let translation follow a page jump even when an earlier image has not loaded yet.
 
 ## [v0.21.3] - 2026-10-26
 ### Added

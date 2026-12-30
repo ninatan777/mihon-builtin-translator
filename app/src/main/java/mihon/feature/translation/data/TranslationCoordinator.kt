@@ -8,14 +8,15 @@ import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -171,8 +172,8 @@ class TranslationCoordinator(
     private data class InFlightSpeculativeOcr(
         val sessionToken: Long,
         val pageKey: PageKey,
-        val cacheKey: PreparedOcrKey,
-        val deferred: Deferred<PreparedOcrEntry?>,
+        val cacheKey: Deferred<PreparedOcrKey?>,
+        val job: Job,
     )
 
     @IgnorableReturnValue
@@ -687,6 +688,7 @@ class TranslationCoordinator(
 
     private suspend fun purgeStaleQueueLocked(validToken: Long) {
         queueMutex.withLock {
+            if (!isSessionActive(validToken)) return@withLock
             val staleKeys = pendingQueue.entries
                 .filter { (_, req) -> req.sessionToken != validToken }
                 .map { it.key }
@@ -848,7 +850,7 @@ class TranslationCoordinator(
             if (
                 activeKey == request.key &&
                 activeRequestToken == sessionToken &&
-                activeJob?.isActive == true
+                activeJob?.isCancelled == false
             ) {
                 continue
             }
@@ -951,39 +953,48 @@ class TranslationCoordinator(
         if (workerJob?.isActive == true) return
         workerJob = coordinatorScope.launch {
             while (true) {
-                val next = queueMutex.withLock {
-                    dequeueNextValidRequestLocked()
-                } ?: break
-
-                val job = launch {
-                    try {
-                        withLogPage(next.page.number) {
-                            processRequest(next)
-                        }
-                    } catch (e: CancellationException) {
-                        resetIfInFlight(next.page)
-                        throw e
-                    } catch (e: Exception) {
-                        logcat(LogPriority.ERROR, e) { "Unexpected translation pipeline error" }
-                        debugLogger?.error(STAGE, pageNumber = next.page.number) {
-                            "Pipeline exception: ${e.javaClass.simpleName} ${e.message}"
-                        }
-                        if (isSessionActive(next.sessionToken)) {
-                            next.page.translationStateFlow.value = TranslationStatus.Error(
-                                message = e.message ?: "Translation failed",
-                            )
-                        }
+                val next: QueuedRequest
+                val job: Job
+                queueMutex.withLock {
+                    next = dequeueNextValidRequestLocked() ?: run {
+                        workerJob = null
+                        return@launch
                     }
+                    // A page jump must see both the selected page and its cancellable job.
+                    job = launch(start = CoroutineStart.LAZY) { processQueuedRequest(next) }
+                    activeJob = job
                 }
-                queueMutex.withLock { activeJob = job }
                 job.join()
                 queueMutex.withLock {
+                    if (job.isCancelled && pendingQueue[next.key]?.page !== next.page) {
+                        resetIfInFlight(next.page)
+                    }
                     if (activeJob === job) {
                         activeJob = null
                         activeKey = null
                         activeRequestToken = 0L
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun processQueuedRequest(next: QueuedRequest) {
+        try {
+            withLogPage(next.page.number) {
+                processRequest(next)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Unexpected translation pipeline error" }
+            debugLogger?.error(STAGE, pageNumber = next.page.number) {
+                "Pipeline exception: ${e.javaClass.simpleName} ${e.message}"
+            }
+            if (isSessionActive(next.sessionToken)) {
+                next.page.translationStateFlow.value = TranslationStatus.Error(
+                    message = e.message ?: "Translation failed",
+                )
             }
         }
     }
@@ -995,6 +1006,11 @@ class TranslationCoordinator(
             return@withContext
         }
         val pageState = page.statusFlow.first { it == Page.State.Ready || it is Page.State.Error }
+        val prefetch = queueMutex.withLock {
+            inFlightSpeculativeOcr?.takeIf { it.sessionToken == request.sessionToken && it.pageKey == request.key }
+        }
+        // Serialize reads of the same stream, but let the fresh read overlap speculative OCR.
+        val prefetchedKey = if (pageState == Page.State.Ready) prefetch?.cacheKey?.await() else null
         if (!isSessionActive(request.sessionToken)) {
             resetIfInFlight(page)
             return@withContext
@@ -1120,12 +1136,16 @@ class TranslationCoordinator(
         }
 
         val preparedKey = PreparedOcrKey(imageHash = imageHash, configFingerprint = configFingerprint)
+        if (prefetch != null && !prefetch.job.isCompleted) {
+            if (request.bypassCache || prefetchedKey != preparedKey) {
+                prefetch.job.cancel()
+            } else {
+                page.translationStateFlow.value = TranslationStatus.Detecting()
+                prefetch.job.join()
+            }
+        }
         val prefetchedEntry = if (!request.bypassCache) {
-            consumeOrAwaitPreparedOcr(
-                sessionToken = request.sessionToken,
-                cacheKey = preparedKey,
-                page = page,
-            )
+            takePreparedOcrEntry(preparedKey)
         } else {
             removePreparedOcrEntry(preparedKey)
             null
@@ -1422,18 +1442,12 @@ class TranslationCoordinator(
     }
 
     private suspend fun launchSpeculativeVisionPrefetchIfEligible(sessionToken: Long) {
-        if (isLowRamDevice() || !textDetector.isAvailable || !ocrEngine.isAvailable) return
+        if (isLowRamDevice()) return
 
-        val candidate = queueMutex.withLock {
-            if (!isSessionActive(sessionToken)) return@withLock null
-            val existing = inFlightSpeculativeOcr
-            if (existing != null) {
-                if (existing.sessionToken == sessionToken && existing.deferred.isActive) {
-                    return@withLock null
-                }
-                cancelSpeculativePrefetchLocked()
-            }
-            pendingQueue.values
+        val prefetch = queueMutex.withLock {
+            if (!isSessionActive(sessionToken)) return
+            if (inFlightSpeculativeOcr?.job?.isCompleted == false) return
+            val candidate = pendingQueue.values
                 .asSequence()
                 .filter { req ->
                     req.sessionToken == sessionToken &&
@@ -1441,17 +1455,47 @@ class TranslationCoordinator(
                         req.page.status == Page.State.Ready &&
                         req.page.stream != null
                 }
-                .minByOrNull { it.priority }
-        } ?: return
+                .minByOrNull { it.priority } ?: return
 
-        val candidateBytes = try {
-            candidate.page.stream?.invoke()?.use { it.readBytes() }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
+            val cacheKey = CompletableDeferred<PreparedOcrKey?>()
+            val job = coordinatorScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    withLogPage(candidate.page.number) {
+                        runSpeculativeOcrPrefetch(candidate, cacheKey)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    debugLogger?.warn(STAGE, pageNumber = candidate.page.number) {
+                        "Speculative OCR skipped: ${e.javaClass.simpleName}"
+                    }
+                }
+            }
+            inFlightSpeculativeOcr = InFlightSpeculativeOcr(sessionToken, candidate.key, cacheKey, job)
+            job.invokeOnCompletion {
+                // Release the foreground reader even if a cancelled or failed read never produced a key.
+                cacheKey.complete(null)
+                coordinatorScope.launch {
+                    queueMutex.withLock {
+                        if (inFlightSpeculativeOcr?.job === job) {
+                            inFlightSpeculativeOcr = null
+                        }
+                    }
+                }
+            }
+            job
         }
-        if (candidateBytes == null || candidateBytes.isEmpty()) return
+        prefetch.start()
+    }
+
+    private suspend fun runSpeculativeOcrPrefetch(
+        candidate: QueuedRequest,
+        cacheKey: CompletableDeferred<PreparedOcrKey?>,
+    ) {
+        if (!isSessionActive(candidate.sessionToken) || !textDetector.isAvailable || !ocrEngine.isAvailable) return
+        val candidateBytes = candidate.page.stream?.invoke()?.use { it.readBytes() } ?: return
+        currentCoroutineContext().ensureActive()
+        if (candidateBytes.isEmpty() || !isSessionActive(candidate.sessionToken)) return
 
         val imageHash = candidateBytes.toByteString().sha256().hex()
         val fontScale = preferences.fontScale.get()
@@ -1466,6 +1510,7 @@ class TranslationCoordinator(
             currentSfxMode = sfxMode,
         )
         val preparedKey = PreparedOcrKey(imageHash = imageHash, configFingerprint = configFp)
+        cacheKey.complete(preparedKey)
         if (hasPreparedOcrEntry(preparedKey)) return
         if (
             cache.getRenderedFile(imageHash, configFp, renderFp, candidate.mangaId)?.exists() == true ||
@@ -1474,91 +1519,26 @@ class TranslationCoordinator(
             return
         }
 
-        queueMutex.withLock {
-            if (!isSessionActive(sessionToken)) return
-            val existing = inFlightSpeculativeOcr
-            if (existing != null && existing.sessionToken == sessionToken && existing.deferred.isActive) {
-                return
-            }
-            val deferred = coordinatorScope.async(dispatcher) {
-                runSpeculativeOcrPrefetch(
-                    sessionToken = sessionToken,
-                    candidate = candidate,
-                    candidateBytes = candidateBytes,
-                    sfxMode = sfxMode,
-                    preparedKey = preparedKey,
-                )
-            }
-            inFlightSpeculativeOcr = InFlightSpeculativeOcr(
-                sessionToken = sessionToken,
-                pageKey = candidate.key,
-                cacheKey = preparedKey,
-                deferred = deferred,
-            )
-            deferred.invokeOnCompletion {
-                coordinatorScope.launch {
-                    queueMutex.withLock {
-                        if (inFlightSpeculativeOcr?.deferred === deferred) {
-                            inFlightSpeculativeOcr = null
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun runSpeculativeOcrPrefetch(
-        sessionToken: Long,
-        candidate: QueuedRequest,
-        candidateBytes: ByteArray,
-        sfxMode: SfxTranslationMode,
-        preparedKey: PreparedOcrKey,
-    ): PreparedOcrEntry? = withLogPage(candidate.page.number) {
-        if (!isSessionActive(sessionToken) || isLowRamDevice()) return@withLogPage null
+        currentCoroutineContext().ensureActive()
+        if (!isSessionActive(candidate.sessionToken) || isLowRamDevice()) return
         val entry = runVisionForBlocks(
             originalBytes = candidateBytes,
             sfxMode = sfxMode,
             bypassChineseSkip = false,
             pageNumber = candidate.page.number,
             maxPixels = maxSpeculativeImagePixels,
-        ) ?: return@withLogPage null
-        if (!isSessionActive(sessionToken)) return@withLogPage null
-        putPreparedOcrEntry(preparedKey, entry)
-        entry
+        ) ?: return
+        currentCoroutineContext().ensureActive()
+        synchronized(sessionLock) {
+            if (activeSessionToken == candidate.sessionToken) {
+                putPreparedOcrEntry(preparedKey, entry)
+            }
+        }
     }
 
     private suspend fun <T> withLogPage(pageNumber: Int, block: suspend () -> T): T {
         val logger = debugLogger ?: return block()
         return logger.withPageContext(pageNumber, block)
-    }
-
-    private suspend fun consumeOrAwaitPreparedOcr(
-        sessionToken: Long,
-        cacheKey: PreparedOcrKey,
-        page: ReaderPage,
-    ): PreparedOcrEntry? {
-        takePreparedOcrEntry(cacheKey)?.let { return it }
-
-        val matchingDeferred = queueMutex.withLock {
-            val existing = inFlightSpeculativeOcr
-            if (existing != null && existing.sessionToken == sessionToken && existing.cacheKey == cacheKey) {
-                existing.deferred
-            } else {
-                null
-            }
-        } ?: return null
-
-        page.translationStateFlow.value = TranslationStatus.Detecting()
-        val awaited = try {
-            matchingDeferred.await()
-        } catch (_: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            null
-        } catch (_: Exception) {
-            null
-        }
-        val stored = takePreparedOcrEntry(cacheKey)
-        return stored ?: awaited
     }
 
     private fun hasPreparedOcrEntry(key: PreparedOcrKey): Boolean {
@@ -1592,8 +1572,8 @@ class TranslationCoordinator(
     }
 
     private fun cancelSpeculativePrefetchLocked() {
-        inFlightSpeculativeOcr?.deferred?.cancel()
-        inFlightSpeculativeOcr = null
+        // A cancelled stream can still be reading. Keep it registered until the job finishes.
+        inFlightSpeculativeOcr?.job?.cancel()
     }
 
     private fun isTranslationPotentiallyEnabled(mangaId: Long): Boolean {
