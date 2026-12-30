@@ -1124,6 +1124,18 @@ class ReaderViewModel(
         activePage?.let { retranslatePage(it, forceLocal) }
     }
 
+    suspend fun prioritizeCurrentPageTranslation(): Boolean {
+        if (!state.value.translationEnabled) return false
+        val current = activePage ?: return false
+        val pages = current.chapter.pages ?: return false
+        return translationCoordinator.prioritizeCurrentPage(
+            chapterPages = pages,
+            currentIndex = current.index,
+            mangaId = manga?.id,
+            mangaTitle = manga?.title,
+        )
+    }
+
     fun openMangaGlossaryDialog() {
         mutableState.update { it.copy(dialog = Dialog.MangaGlossary) }
     }

@@ -1332,4 +1332,5 @@
     <string name="reader_translation_quick_copy_page_log">Copy log</string>
     <string name="translation_debug_page_log_copied">Copied page %1$d translation log (%2$d entries)</string>
     <string name="translation_debug_page_log_copied_fallback">No entries for page %1$d; copied last %2$d session log entries</string>
+    <string name="translation_status_prioritized_toast">Prioritized page %1$d</string>
 </resources>

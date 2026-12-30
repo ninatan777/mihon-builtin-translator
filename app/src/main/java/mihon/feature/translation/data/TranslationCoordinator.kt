@@ -354,6 +354,99 @@ class TranslationCoordinator(
         }
     }
 
+    suspend fun prioritizeCurrentPage(
+        chapterPages: List<ReaderPage>,
+        currentIndex: Int,
+        mangaId: Long? = null,
+        mangaTitle: String? = null,
+    ): Boolean {
+        if (chapterPages.isEmpty() || currentIndex !in chapterPages.indices) return false
+
+        val sessionToken = ensureSessionForManga(mangaId)
+        val snapshot = ActiveChapterSnapshot(
+            sessionToken = sessionToken,
+            chapterPages = chapterPages,
+            currentIndex = currentIndex,
+            mangaId = mangaId,
+            mangaTitle = mangaTitle,
+        )
+        synchronized(sessionLock) {
+            if (activeSessionToken == sessionToken) {
+                activeChapterSnapshot = snapshot
+            }
+        }
+
+        val currentTargetPage = chapterPages[currentIndex].translationTarget
+        val currentKey = pageKeyOf(currentTargetPage, mangaId)
+        var preempted = false
+        var preemptedActive = false
+        var preemptedSpeculative = false
+
+        queueMutex.withLock {
+            if (!isSessionActive(sessionToken)) return false
+            if (
+                activeKey == currentKey &&
+                activeRequestToken == sessionToken &&
+                activeJob?.isCancelled == false
+            ) {
+                return false
+            }
+
+            if (
+                activeKey != null &&
+                (activeKey != currentKey || activeRequestToken != sessionToken) &&
+                activeJob?.isCancelled == false
+            ) {
+                activeJob?.cancel()
+                preempted = true
+                preemptedActive = true
+            }
+
+            val speculative = inFlightSpeculativeOcr
+            if (
+                speculative != null &&
+                !speculative.job.isCompleted &&
+                (speculative.pageKey != currentKey || speculative.sessionToken != sessionToken)
+            ) {
+                cancelSpeculativePrefetchLocked()
+                preempted = true
+                preemptedSpeculative = true
+            }
+
+            if (
+                pendingQueue.entries.any { (k, req) ->
+                    k != currentKey &&
+                        (req.sessionToken != sessionToken || k.pageIndex < currentIndex || req.priority <= 0)
+                }
+            ) {
+                preempted = true
+            }
+
+            val plan = buildDynamicLookaheadPlan(
+                snapshot = snapshot,
+                includePreviousPageGrace = false,
+            )
+            applyLookaheadPlanLocked(
+                sessionToken = sessionToken,
+                plan = plan,
+                forceReenqueueFreshPages = false,
+                cancelActiveOutsideWindow = true,
+            )
+            pendingQueue[currentKey]?.let { existing ->
+                pendingQueue[currentKey] = existing.copy(priority = -1)
+            }
+            ensureWorkerLocked()
+        }
+
+        if (preempted) {
+            debugLogger?.info(STAGE, pageNumber = currentTargetPage.number) {
+                "Prioritized current page (preemptedActive=$preemptedActive, " +
+                    "preemptedSpeculative=$preemptedSpeculative, token=$sessionToken)"
+            }
+        }
+        return preempted
+    }
+
     fun retranslatePage(
         page: ReaderPage,
         mangaId: Long? = null,
@@ -715,7 +808,10 @@ class TranslationCoordinator(
         }
     }
 
-    private fun buildDynamicLookaheadPlan(snapshot: ActiveChapterSnapshot): LookaheadPlan {
+    private fun buildDynamicLookaheadPlan(
+        snapshot: ActiveChapterSnapshot,
+        includePreviousPageGrace: Boolean = true,
+    ): LookaheadPlan {
         val chapterPages = snapshot.chapterPages
         val currentIndex = snapshot.currentIndex
         val preloadCount = preferences.preloadPages.get().coerceIn(
@@ -727,7 +823,7 @@ class TranslationCoordinator(
         val windowKeys = HashSet<PageKey>(preloadCount + MAX_NOTEXT_PRELOAD_EXTENSION + 2)
 
         // Retain 1-page backward grace window so back-and-forth page-turn jitter never aborts an in-flight request.
-        if (currentIndex > 0) {
+        if (includePreviousPageGrace && currentIndex > 0) {
             val graceTargetPage = chapterPages[currentIndex - 1].translationTarget
             windowKeys.add(pageKeyOf(graceTargetPage, snapshot.mangaId))
         }

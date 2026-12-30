@@ -61,7 +61,7 @@
 
 [`TranslationPreferences.kt`](./app/src/main/java/mihon/feature/translation/data/TranslationPreferences.kt) 通过两个独立版本常量控制双层磁盘缓存自动失效，修改算法时请严格按影响范围递增：
 
-- **`CONFIG_CACHE_VERSION`（当前 `"v11"`）**：当文本检测阈值、OCR 预处理/门控、多列切分、拟声词/熟肉过滤规则或翻译提示词结构发生变化，导致旧的 `PageTranslationMeta`（框集合、原文或译文）需要重新生成时递增。
+- **`CONFIG_CACHE_VERSION`（当前 `"v12"`）**：当文本检测阈值、OCR 预处理/门控、多列切分、拟声词/熟肉过滤规则或翻译提示词/完整性校验发生变化，导致旧的 `PageTranslationMeta`（框集合、原文或译文）需要重新生成时递增。
 - **`RENDER_CACHE_VERSION`（当前 `"v7"`）**：**仅当** `TypesetterInpainter` 抹字修补、`TypesetterLayout` 排版字号/标点旋转/纵中横或 `CanvasTypesetter` 绘制像素发生变化，而 `PageTranslationMeta` 本身无需重跑 OCR 与 LLM 时递增（这样用户升级后可直接从已缓存的 `meta` 零 Token 免费重绘新译图）。
 
 ---
@@ -93,5 +93,5 @@
 1. **Target `dev` Only**: Fork `ninatan777/mihon-builtin-translator`, branch off **`dev`**, and open all Pull Requests strictly against **`ninatan777/mihon-builtin-translator` branch `dev`** (never against `main` or upstream `mihonapp/mihon`).
 2. **Verify Offline / Locally with JDK 21**: Run `./gradlew spotlessApply` and `./gradlew check` (**150/150** `:app` unit tests passing, **0** compiler warnings, **0** new Lint warnings). Do not edit `gradle/`.
 3. **Pure-JVM Tests & Desktop Harness**: Keep vision, protocol, and typesetting algorithms in pure-JVM classes with JUnit 5 tests, and verify OCR/typesetting changes with `.\tools\translation-harness\run.ps1`.
-4. **Cache Versions & i18n**: Bump `CONFIG_CACHE_VERSION` (`v11`) for OCR/filter/prompt changes or `RENDER_CACHE_VERSION` (`v7`) for pixel/layout-only changes; localize all new translation UI strings in both `base/strings.xml` and `zh-rCN/strings.xml`.
+4. **Cache Versions & i18n**: Bump `CONFIG_CACHE_VERSION` (`v12`) for OCR/filter/prompt changes or `RENDER_CACHE_VERSION` (`v7`) for pixel/layout-only changes; localize all new translation UI strings in both `base/strings.xml` and `zh-rCN/strings.xml`.
 5. **Follow [`AGENTS.md`](./AGENTS.md)**: Keep commits focused, test everything you touch, credit prior authors when improving existing work, and apply transparent AI disclosure (`AI-assisted` vs. `AI-led` authorship & `Co-authored-by` trailers).

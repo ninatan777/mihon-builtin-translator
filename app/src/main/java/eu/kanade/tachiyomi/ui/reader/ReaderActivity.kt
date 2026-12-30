@@ -374,6 +374,7 @@ class ReaderActivity : BaseActivity() {
                             when {
                                 pillStatus.requiresTranslationSetup() -> openTranslationSettings()
                                 state.currentPageHasTranslation -> viewModel.toggleShowOriginalForCurrentPage()
+                                pillStatus is TranslationStatus.Queued -> prioritizeCurrentPageTranslation()
                                 pillStatus is TranslationStatus.Error -> viewModel.retranslateCurrentPage()
                             }
                         },
@@ -1203,6 +1204,18 @@ class ReaderActivity : BaseActivity() {
         )
     }
 
+    private fun prioritizeCurrentPageTranslation() {
+        lifecycleScope.launch {
+            val pageNumber = viewModel.state.value.currentPage.coerceAtLeast(1)
+            if (viewModel.prioritizeCurrentPageTranslation()) {
+                menuToggleToast?.cancel()
+                menuToggleToast = toast(
+                    stringResource(MR.strings.translation_status_prioritized_toast, pageNumber),
+                )
+            }
+        }
+    }
+
     /**
      * Forces the user preferred [orientation] on the activity.
      */
@@ -1329,6 +1342,7 @@ private fun ReaderTranslationStatusPill(
         else -> MaterialTheme.colorScheme.onSurface
     }
     val clickable = hasTranslatedImage ||
+        status is TranslationStatus.Queued ||
         status is TranslationStatus.Error ||
         status.requiresTranslationSetup()
 

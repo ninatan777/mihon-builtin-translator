@@ -666,4 +666,27 @@ class OpenAiCompatibleTranslatorTest {
                 .error.shouldBeInstanceOf<TranslationFailure.ParseError>()
             parseFailure.message shouldContain "BROKEN_NON_JSON_OUTPUT_MARKER"
         }
+
+    @Test
+    fun `repairs stray trailing quote after numeric id without breaking valid stringified ids or digits in text`() {
+        // Real field glitch from deepseek-flash on 12-block page: {"id":12","text":"3/35"}
+        val strayIdQuoteRaw =
+            """{"translations":[{"id":1,"text":"比分是3:12"},{"id":12","text":"3/35"}]}"""
+        val repairedResult = CloudTranslationProtocol.parseCompletionResponse(
+            responseBody = completionBody(strayIdQuoteRaw),
+            expectedIds = setOf(1, 12),
+            engineLabel = "deepseek-chat",
+        ).shouldBeInstanceOf<TranslationBatchResult.Success>()
+        repairedResult.translations shouldBe mapOf(1 to "比分是3:12", 12 to "3/35")
+
+        // Valid quoted string IDs ("id":"12") must continue parsing cleanly untouched
+        val validQuotedIdsRaw =
+            """{"translations":[{"id":"1","text":"芽衣"},{"id":"12","text":"3/35"}]}"""
+        val validQuotedResult = CloudTranslationProtocol.parseCompletionResponse(
+            responseBody = completionBody(validQuotedIdsRaw),
+            expectedIds = setOf(1, 12),
+            engineLabel = "deepseek-chat",
+        ).shouldBeInstanceOf<TranslationBatchResult.Success>()
+        validQuotedResult.translations shouldBe mapOf(1 to "芽衣", 12 to "3/35")
+    }
 }

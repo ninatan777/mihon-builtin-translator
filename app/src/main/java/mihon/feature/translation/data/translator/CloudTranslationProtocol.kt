@@ -489,9 +489,9 @@ object CloudTranslationProtocol {
     }
 
     /**
-     * Repairs unescaped ASCII double quotes and literal newlines emitted inside JSON string values
-     * by LLMs (e.g. `"text":"成为"零NG"的妻子"` or `"text":""玛·洛布""`), while leaving valid JSON
-     * (including empty strings `""`) untouched.
+     * Repairs unescaped ASCII double quotes, literal newlines inside JSON string values, and stray
+     * trailing quotes emitted right after unquoted numeric literals (e.g. `{"id":12","text":"3/35"}`),
+     * while leaving valid JSON (including quoted string IDs `"id":"12"` and empty strings `""`) untouched.
      */
     internal fun repairUnescapedInnerQuotes(input: String): String {
         if (input.isEmpty()) return input
@@ -502,9 +502,14 @@ object CloudTranslationProtocol {
         for (i in input.indices) {
             val ch = input[i]
             if (!inString) {
-                sb.append(ch)
                 if (ch == '"') {
+                    if (isStrayQuoteAfterUnquotedNumber(input, i)) {
+                        continue
+                    }
+                    sb.append(ch)
                     inString = true
+                } else {
+                    sb.append(ch)
                 }
                 continue
             }
@@ -534,6 +539,37 @@ object CloudTranslationProtocol {
             }
         }
         return sb.toString()
+    }
+
+    private fun isStrayQuoteAfterUnquotedNumber(text: String, quoteIndex: Int): Boolean {
+        var prev = quoteIndex - 1
+        while (prev >= 0 && text[prev].isWhitespace()) {
+            prev--
+        }
+        if (prev < 0 || text[prev] !in '0'..'9') return false
+
+        var numStart = prev
+        while (
+            numStart > 0 &&
+            (text[numStart - 1] in '0'..'9' || text[numStart - 1] == '.' || text[numStart - 1] == '-')
+        ) {
+            numStart--
+        }
+        var beforeNum = numStart - 1
+        while (beforeNum >= 0 && text[beforeNum].isWhitespace()) {
+            beforeNum--
+        }
+        if (beforeNum < 0 || (text[beforeNum] != ':' && text[beforeNum] != '[' && text[beforeNum] != ',')) {
+            return false
+        }
+
+        var next = quoteIndex + 1
+        while (next < text.length && text[next].isWhitespace()) {
+            next++
+        }
+        if (next >= text.length) return true
+        val nextCh = text[next]
+        return nextCh == ',' || nextCh == '}' || nextCh == ']'
     }
 
     private fun isLikelyJsonStringClosingQuote(text: String, quoteIndex: Int): Boolean {

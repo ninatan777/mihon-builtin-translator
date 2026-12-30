@@ -1136,4 +1136,5 @@
     <string name="reader_translation_quick_copy_page_log">复制本页日志</string>
     <string name="translation_debug_page_log_copied">已复制第 %1$d 页翻译日志（%2$d 条）</string>
     <string name="translation_debug_page_log_copied_fallback">第 %1$d 页暂无记录，已复制本会话最近 %2$d 条日志</string>
+    <string name="translation_status_prioritized_toast">已优先翻译第 %1$d 页</string>
 </resources>

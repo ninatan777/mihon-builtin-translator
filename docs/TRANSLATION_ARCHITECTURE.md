@@ -271,8 +271,8 @@ flowchart TD
 - **Layer 1 — `meta` 层**（`cacheDir/translation_cache/meta`，默认 TTL **30 天**）：以 `"$imageHash|$configFingerprint"` 为键存储 JSON 序列化的 `PageTranslationMeta`（含框坐标、OCR 原文、分类标记与译文）。
 - **Layer 2 — `rendered` 层**（`cacheDir/translation_cache/rendered`，默认 TTL **14 天**）：以 `"$imageHash|$configFingerprint|$renderFingerprint"` 为键存储 **WebP 有损质量 `88`**（`RENDERED_WEBP_QUALITY = 88`，相比无损单页体积缩减约 80%）的嵌字成图。
 - **缓存版本号契约**：
-  - `CONFIG_CACHE_VERSION = "v11"`：当检测、OCR、分类过滤或翻译提示词逻辑变更影响 `PageTranslationMeta` 内容时递增；
-  - `RENDER_CACHE_VERSION = "v7"`：仅当抹字修补、排版布局或字体绘制变更时递增（旧 `v11` `meta` 缓存直接免费重绘成 `v7` 译图，**0 API Token 开销**）。
+  - `CONFIG_CACHE_VERSION = "v12"`：当检测、OCR、分类过滤或翻译提示词/解析完整性逻辑变更影响 `PageTranslationMeta` 内容时递增；
+  - `RENDER_CACHE_VERSION = "v7"`：仅当抹字修补、排版布局或字体绘制变更时递增（旧 `v12` `meta` 缓存直接免费重绘成 `v7` 译图，**0 API Token 开销**）。
 - **清单追踪、写入免扫盘快速预检与白名单治理**：
   - `noBackupFilesDir/translation_cache/cache_manifest.json` 在 `manifestMutex` 保护下记录每个缓存键的 `{mangaId, sizeBytes, lastAccessMs, layer}`（延迟 2 秒合并落盘）。
   - **写后免扫盘预检（PR #1 优化）**：每次译图落盘调用 `enforceSizeLimit(maxBytes, afterWrite = true)` 时，先在内存中检查 `manifestFitsWithinLimitLocked(maxBytes)` —— 因为磁盘上缺失或过期文件只会令真实占用更小，只要账面总字节数未超限即直接 O(1) 返回，跳过全目录磁盘对账扫描；仅在账面超限或显式整理时才执行对账，并按 `lastAccessMs` 从旧到新（同时间戳优先淘汰体积更大的 `RENDERED` 层）LRU 驱逐非白名单条目至上限的 **80%**（`LRU_TARGET_RATIO = 0.80`）。

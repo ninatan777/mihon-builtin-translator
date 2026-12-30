@@ -15,9 +15,11 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -1375,5 +1377,124 @@ class TranslationCoordinatorTest {
             coVerify(exactly = 1) { detector.closeSessions() }
             coVerify(exactly = 1) { ocr.closeSessions() }
             logger.formatAllEntries() shouldContain "[COORD] Unloaded idle ONNX vision sessions"
+        }
+
+    @Test
+    fun `prioritizeCurrentPage preempts grace-window page keeping completed meta and no-ops when already active`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val detector = mockk<TextDetector>()
+            val ocr = mockk<OcrEngine>()
+            val translator = mockk<TextTranslator>()
+            val typesetter = mockk<ImageTypesetter>()
+
+            every { detector.isAvailable } returns true
+            every { ocr.isAvailable } returns true
+
+            val block = TextBlock(
+                id = 1,
+                left = 20f,
+                top = 20f,
+                right = 120f,
+                bottom = 200f,
+                isVertical = true,
+                originalText = "優先テスト",
+            )
+            val bitmapsByIdx = HashMap<Int, Bitmap>()
+            fun bitmapForBytes(bytes: ByteArray): Bitmap {
+                val idx = bytes.decodeToString().substringAfterLast('-').toInt()
+                return bitmapsByIdx.getOrPut(idx) {
+                    mockk<Bitmap>(relaxed = true) {
+                        every { width } returns 800
+                        every { height } returns 1200
+                    }
+                }
+            }
+
+            coEvery { detector.detect(any()) } returns listOf(block)
+            coEvery { ocr.recognize(any(), any(), any()) } returns listOf(block)
+            coEvery { typesetter.render(any(), any(), any(), any()) } answers { firstArg() }
+
+            val p0CloudStarted = CompletableDeferred<Unit>()
+            val p1CloudGate = CompletableDeferred<Unit>()
+            var p0Calls = 0
+            var p1Calls = 0
+
+            coEvery { translator.translatePage(any(), any()) } coAnswers {
+                // Distinguish P0 vs P1 by order: P0 enters first and suspends until cancelled
+                if (p0Calls == 0) {
+                    p0Calls++
+                    p0CloudStarted.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } catch (_: CancellationException) {
+                        // Simulate HTTP 200 completing right as cancellation arrives -> NonCancellable saves meta
+                        TranslationBatchResult.Success(mapOf(1 to "第1页已返回"), "deepseek-chat")
+                    }
+                } else {
+                    p1Calls++
+                    p1CloudGate.await()
+                    TranslationBatchResult.Success(mapOf(1 to "第2页优先完成"), "deepseek-chat")
+                }
+            }
+
+            val cache = makeCache()
+            val preferences = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                preloadPages.set(1)
+            }
+            val coordinator = TranslationCoordinator(
+                textDetector = detector,
+                ocrEngine = ocr,
+                textTranslator = translator,
+                imageTypesetter = typesetter,
+                cache = cache,
+                preferences = preferences,
+                parentScope = backgroundScope,
+                dispatcher = dispatcher,
+                decodeBitmap = ::bitmapForBytes,
+                encodeBitmap = { "rendered-prio".encodeToByteArray() },
+            )
+
+            val pages = makeChapterPages(chapterId = 777L, count = 3)
+            // 1) Select P0 -> P0 becomes active and awaits slow cloud call
+            coordinator.onPageSelected(pages, currentIndex = 0, mangaId = 88L, mangaTitle = "PrioManga")
+            runCurrent()
+            p0CloudStarted.await()
+
+            // 2) Swipe to P1 -> P0 stays alive in currentIndex-1 grace window, P1 is Queued
+            coordinator.onPageSelected(pages, currentIndex = 1, mangaId = 88L, mangaTitle = "PrioManga")
+            runCurrent()
+            pages[1].translationStateFlow.value shouldBe TranslationStatus.Queued
+
+            // 3) User taps Queued pill on P1 -> preempts P0 (returning true) and starts P1 immediately!
+            val preempted = coordinator.prioritizeCurrentPage(
+                chapterPages = pages,
+                currentIndex = 1,
+                mangaId = 88L,
+                mangaTitle = "PrioManga",
+            )
+            preempted shouldBe true
+            runCurrent()
+
+            // P0's completed HTTP 200 meta was preserved by NonCancellable while P0 status reset cleanly to Idle
+            val p0Hash = pages[0].stream!!().use { it.readBytes() }.toByteString().sha256().hex()
+            val cfgFp = preferences.configFingerprint("PrioManga", mangaId = 88L)
+            cache.getMeta(p0Hash, cfgFp, mangaId = 88L)?.blocks?.single()?.translatedText shouldBe "第1页已返回"
+            pages[0].translationStateFlow.value shouldBe TranslationStatus.Idle
+
+            // 4) Tapping pill again while P1 is ALREADY active returns false without restarting P1
+            val duplicateTap = coordinator.prioritizeCurrentPage(
+                chapterPages = pages,
+                currentIndex = 1,
+                mangaId = 88L,
+                mangaTitle = "PrioManga",
+            )
+            duplicateTap shouldBe false
+            p1Calls shouldBe 1
+
+            p1CloudGate.complete(Unit)
+            advanceUntilIdle()
+            pages[1].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
+            pages[2].translationStateFlow.value shouldBe TranslationStatus.Ready("deepseek-chat")
         }
 }
