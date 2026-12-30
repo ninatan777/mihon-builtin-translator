@@ -321,13 +321,11 @@ class TranslationCoordinator(
             }
         }
 
-        val initialPlan = buildDynamicLookaheadPlan(snapshot)
-        debugLogger?.debug(STAGE, pageNumber = currentIndex + 1) {
-            "Schedule window base=${currentIndex + 1}..${initialPlan.baseEndIndex + 1} " +
-                "queued=${initialPlan.targetRequests.size} " +
-                "mangaId=${mangaId ?: UNKNOWN_MANGA_ID} token=$sessionToken"
-        }
         coordinatorScope.launch {
+            var scheduledPageNumber = currentIndex + 1
+            var scheduledBaseEnd = currentIndex
+            var scheduledQueuedCount = 0
+            var applied = false
             queueMutex.withLock {
                 if (!isSessionActive(sessionToken)) return@withLock
                 val latestSnapshot = synchronized(sessionLock) {
@@ -341,6 +339,17 @@ class TranslationCoordinator(
                     cancelActiveOutsideWindow = true,
                 )
                 ensureWorkerLocked()
+                scheduledPageNumber = latestSnapshot.currentIndex + 1
+                scheduledBaseEnd = plan.baseEndIndex
+                scheduledQueuedCount = plan.targetRequests.size
+                applied = true
+            }
+            if (applied) {
+                debugLogger?.debug(STAGE, pageNumber = scheduledPageNumber) {
+                    "Schedule window base=$scheduledPageNumber..${scheduledBaseEnd + 1} " +
+                        "queued=$scheduledQueuedCount " +
+                        "mangaId=${mangaId ?: UNKNOWN_MANGA_ID} token=$sessionToken"
+                }
             }
         }
     }
@@ -527,9 +536,7 @@ class TranslationCoordinator(
         val cachedMeta = cache.getMeta(imageHash, configFingerprint, mangaId = mangaId)
         if (cachedMeta != null) {
             val lines = extractDialogueHistoryLines(cachedMeta.blocks)
-            val renderableBlocks = filterBlocksForSfxMode(cachedMeta.blocks, sfxMode)
-                .filter { it.translatedText.isNotBlank() }
-            if (renderableBlocks.isEmpty()) {
+            if (!hasRenderableBlocks(cachedMeta.blocks, sfxMode)) {
                 return DirectPageTranslationOutcome.NoText(fromCache = true)
             }
             val originalBitmap = decodeBitmap(originalBytes)
@@ -590,11 +597,10 @@ class TranslationCoordinator(
             }
             is TranslationBatchResult.Success -> {
                 val translatedBlocks = batchResult.applyTo(recognizedBlocks)
-                val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
-                    .filter { it.translatedText.isNotBlank() }
+                val hasRenderable = hasRenderableBlocks(translatedBlocks, sfxMode)
                 val meta = PageTranslationMeta(
                     imageHash = imageHash,
-                    blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
+                    blocks = if (!hasRenderable) emptyList() else translatedBlocks,
                     engineUsed = batchResult.engineUsed,
                     translatedAtEpochMs = clock(),
                     isLocalFallback = batchResult.isLocalFallback,
@@ -608,7 +614,7 @@ class TranslationCoordinator(
                     )
                 }
                 currentCoroutineContext().ensureActive()
-                if (renderableBlocks.isEmpty()) {
+                if (!hasRenderable) {
                     debugLogger?.info(STAGE, pageNumber = page.number) {
                         "Translator returned all blank translations -> NoText (untouched original)"
                     }
@@ -1077,9 +1083,8 @@ class TranslationCoordinator(
                     return@withContext
                 }
                 recordDialogueHistory(request.key, request.sessionToken, cachedMeta.blocks)
-                val renderableBlocks = filterBlocksForSfxMode(cachedMeta.blocks, sfxMode)
-                    .filter { it.translatedText.isNotBlank() }
-                if (renderableBlocks.isEmpty()) {
+                val renderableCount = countRenderableBlocks(cachedMeta.blocks, sfxMode)
+                if (renderableCount == 0) {
                     debugLogger?.info(STAGE, pageNumber = page.number) {
                         "Meta cache hit with 0 renderable blocks -> NoText"
                     }
@@ -1092,7 +1097,7 @@ class TranslationCoordinator(
                 }
 
                 debugLogger?.info(STAGE, pageNumber = page.number) {
-                    "Meta cache hit -> re-typesetting ${renderableBlocks.size} blocks (render=$renderFingerprint)"
+                    "Meta cache hit -> re-typesetting $renderableCount blocks (render=$renderFingerprint)"
                 }
                 page.translationStateFlow.value = TranslationStatus.Rendering
                 val originalBitmap = decodeBitmap(originalBytes) ?: run {
@@ -1144,12 +1149,8 @@ class TranslationCoordinator(
                 prefetch.job.join()
             }
         }
-        val prefetchedEntry = if (!request.bypassCache) {
-            takePreparedOcrEntry(preparedKey)
-        } else {
-            removePreparedOcrEntry(preparedKey)
-            null
-        }
+        val removedPrefetch = takePreparedOcrEntry(preparedKey)
+        val prefetchedEntry = if (request.bypassCache) null else removedPrefetch
 
         val visionEntry: PreparedOcrEntry
         if (prefetchedEntry != null) {
@@ -1288,11 +1289,10 @@ class TranslationCoordinator(
             }
             is TranslationBatchResult.Success -> {
                 val translatedBlocks = batchResult.applyTo(recognizedBlocks)
-                val renderableBlocks = filterBlocksForSfxMode(translatedBlocks, sfxMode)
-                    .filter { it.translatedText.isNotBlank() }
+                val hasRenderable = hasRenderableBlocks(translatedBlocks, sfxMode)
                 val meta = PageTranslationMeta(
                     imageHash = imageHash,
-                    blocks = if (renderableBlocks.isEmpty()) emptyList() else translatedBlocks,
+                    blocks = if (!hasRenderable) emptyList() else translatedBlocks,
                     engineUsed = batchResult.engineUsed,
                     translatedAtEpochMs = clock(),
                     isLocalFallback = batchResult.isLocalFallback,
@@ -1320,7 +1320,7 @@ class TranslationCoordinator(
                     resetIfInFlight(page)
                     return@withContext
                 }
-                if (renderableBlocks.isEmpty()) {
+                if (!hasRenderable) {
                     debugLogger?.info(STAGE, pageNumber = page.number) {
                         "Translator returned all blank translations -> NoText (untouched original)"
                     }
@@ -1556,12 +1556,6 @@ class TranslationCoordinator(
     private fun takePreparedOcrEntry(key: PreparedOcrKey): PreparedOcrEntry? {
         return synchronized(preparedOcrLock) {
             preparedOcrCache.remove(key)
-        }
-    }
-
-    private fun removePreparedOcrEntry(key: PreparedOcrKey) {
-        synchronized(preparedOcrLock) {
-            val _ = preparedOcrCache.remove(key)
         }
     }
 
@@ -1828,6 +1822,24 @@ class TranslationCoordinator(
             blocks
         }
     }
+
+    private fun isRenderableTranslatedBlock(
+        block: TextBlock,
+        sfxMode: SfxTranslationMode,
+    ): Boolean {
+        return (sfxMode != SfxTranslationMode.SPEECH_ONLY_KEEP_SFX || !block.isSfx) &&
+            block.translatedText.isNotBlank()
+    }
+
+    private fun hasRenderableBlocks(
+        blocks: List<TextBlock>,
+        sfxMode: SfxTranslationMode,
+    ): Boolean = blocks.any { isRenderableTranslatedBlock(it, sfxMode) }
+
+    private fun countRenderableBlocks(
+        blocks: List<TextBlock>,
+        sfxMode: SfxTranslationMode,
+    ): Int = blocks.count { isRenderableTranslatedBlock(it, sfxMode) }
 
     private fun extractDialogueHistoryLines(blocks: List<TextBlock>): List<String> {
         return blocks

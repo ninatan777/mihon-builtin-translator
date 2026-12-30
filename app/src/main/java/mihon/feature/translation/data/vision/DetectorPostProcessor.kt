@@ -310,13 +310,6 @@ internal object DetectorPostProcessor {
         return kept
     }
 
-    internal fun computeIoU(a: RawDetection, b: RawDetection): Float {
-        val interArea = computeIntersectionArea(a, b)
-        if (interArea <= 0f) return 0f
-        val unionArea = a.area + b.area - interArea
-        return if (unionArea > 0f) interArea / unionArea else 0f
-    }
-
     internal fun computeIntersectionArea(a: RawDetection, b: RawDetection): Float {
         val interLeft = max(a.left, b.left)
         val interTop = max(a.top, b.top)

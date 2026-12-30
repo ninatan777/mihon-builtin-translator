@@ -302,4 +302,60 @@ class TypesetterInpainterTest {
         inpaintOutcome.strokeColor shouldBe TypesetterInpainter.DARK_STROKE_COLOR
         TypesetterInpainter.pixelLuminance(pixels[80 * imgW + 58]) shouldBeLessThan 60f
     }
+
+    private fun TypesetterInpainter.inpaintFullImage(
+        pixels: IntArray,
+        imageWidth: Int,
+        imageHeight: Int,
+        block: TextBlock,
+        sfxMode: SfxTranslationMode = SfxTranslationMode.TRANSLATE_ALL,
+    ): TypesetterInpainter.InpaintResult? {
+        if (imageWidth <= 1 || imageHeight <= 1 || pixels.size < imageWidth * imageHeight) return null
+        val clamped = TypesetterInpainter.NormalizedBox(
+            left = block.left.coerceIn(0f, imageWidth.toFloat()),
+            top = block.top.coerceIn(0f, imageHeight.toFloat()),
+            right = block.right.coerceIn(0f, imageWidth.toFloat()),
+            bottom = block.bottom.coerceIn(0f, imageHeight.toFloat()),
+        )
+        val roi = computeRoiBounds(clamped, imageWidth, imageHeight) ?: return null
+        val roiW = roi.width
+        val roiH = roi.height
+        val roiPixels = IntArray(roiW * roiH)
+        for (y in 0 until roiH) {
+            System.arraycopy(
+                pixels,
+                (roi.top + y) * imageWidth + roi.left,
+                roiPixels,
+                y * roiW,
+                roiW,
+            )
+        }
+
+        val outcome = inpaintRoi(
+            roiPixels = roiPixels,
+            roiWidth = roiW,
+            roiHeight = roiH,
+            roiLeft = roi.left,
+            roiTop = roi.top,
+            blockRect = clamped,
+            isFreeText = block.isFreeText,
+            isSfx = block.isSfx,
+            sfxMode = sfxMode,
+            explicitBackgroundColor = block.backgroundColor,
+            explicitTextColor = block.textColor,
+        )
+
+        if (outcome.modifiedPixelCount > 0) {
+            for (y in 0 until roiH) {
+                System.arraycopy(
+                    roiPixels,
+                    y * roiW,
+                    pixels,
+                    (roi.top + y) * imageWidth + roi.left,
+                    roiW,
+                )
+            }
+        }
+        return outcome
+    }
 }

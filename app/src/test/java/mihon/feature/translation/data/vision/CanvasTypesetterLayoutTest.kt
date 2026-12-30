@@ -6,7 +6,6 @@ import io.kotest.matchers.floats.shouldBeLessThan
 import io.kotest.matchers.floats.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
-import mihon.feature.translation.data.vision.TypesetterLayout.BackingStyle
 import mihon.feature.translation.data.vision.TypesetterLayout.TextLayoutPlan
 import mihon.feature.translation.domain.model.SfxTranslationMode
 import mihon.feature.translation.domain.model.TextBlock
@@ -107,30 +106,7 @@ class CanvasTypesetterLayoutTest {
     }
 
     @Test
-    fun `analyzes border pixels for speech bubble vs screentone and respects SFX backing modes`() {
-        // White speech bubble with a few black ink border pixels crossing the ring
-        val white = 0xFFFFFFFF.toInt()
-        val black = 0xFF000000.toInt()
-        val bubbleRing = IntArray(40) { idx -> if (idx < 4) black else white }
-
-        val bubbleSample = TypesetterLayout.analyzeBorderPixels(bubbleRing)
-        bubbleSample.isLowVariance shouldBe true
-        bubbleSample.dominantColor shouldBe white
-        bubbleSample.textColor shouldBe 0xFF181818.toInt()
-
-        // High-variance multi-tone artwork / screentone ring
-        val tones = intArrayOf(
-            0xFF101010.toInt(),
-            0xFF505050.toInt(),
-            0xFF909090.toInt(),
-            0xFFD0D0D0.toInt(),
-            0xFFF8F8F8.toInt(),
-            0xFF3070B0.toInt(),
-        )
-        val artRing = IntArray(60) { idx -> tones[idx % tones.size] }
-        val artSample = TypesetterLayout.analyzeBorderPixels(artRing)
-        artSample.isLowVariance shouldBe false
-
+    fun `respects SFX visibility modes and alpha clamping`() {
         val sfxBlock = TextBlock(
             id = 1,
             left = 10f,
@@ -144,16 +120,15 @@ class CanvasTypesetterLayoutTest {
         )
         TypesetterLayout.shouldRenderBlock(sfxBlock, SfxTranslationMode.SPEECH_ONLY_KEEP_SFX) shouldBe false
         TypesetterLayout.shouldRenderBlock(sfxBlock, SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE) shouldBe true
-        TypesetterLayout.resolveBackingStyle(
-            block = sfxBlock,
-            sample = bubbleSample,
-            sfxMode = SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE,
-        ) shouldBe BackingStyle.FLOATING_STROKE_ONLY
-        TypesetterLayout.resolveBackingStyle(
-            block = sfxBlock,
-            sample = artSample,
-            sfxMode = SfxTranslationMode.TRANSLATE_ALL,
-        ) shouldBe BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE
+        TypesetterLayout.shouldRenderBlock(sfxBlock, SfxTranslationMode.TRANSLATE_ALL) shouldBe true
+        TypesetterLayout.shouldRenderBlock(
+            sfxBlock.copy(translatedText = " "),
+            SfxTranslationMode.TRANSLATE_ALL,
+        ) shouldBe false
+        TypesetterLayout.shouldRenderBlock(sfxBlock.copy(right = 12f), SfxTranslationMode.TRANSLATE_ALL) shouldBe false
+
+        TypesetterLayout.withAlpha(0x12345678, 0x80) shouldBe 0x80345678.toInt()
+        TypesetterLayout.withAlpha(0xFF112233.toInt(), 300) shouldBe 0xFF112233.toInt()
     }
 
     @Test

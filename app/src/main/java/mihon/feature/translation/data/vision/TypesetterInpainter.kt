@@ -1,7 +1,6 @@
 package mihon.feature.translation.data.vision
 
 import mihon.feature.translation.domain.model.SfxTranslationMode
-import mihon.feature.translation.domain.model.TextBlock
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -74,12 +73,6 @@ internal object TypesetterInpainter {
 
         val height: Float
             get() = (bottom - top).coerceAtLeast(0f)
-
-        val centerX: Float
-            get() = (left + right) * 0.5f
-
-        val centerY: Float
-            get() = (top + bottom) * 0.5f
     }
 
     data class RoiBounds(
@@ -98,12 +91,9 @@ internal object TypesetterInpainter {
     data class InpaintResult(
         val mode: InpaintMode,
         val layoutBox: NormalizedBox,
-        val backgroundColor: Int,
         val textColor: Int,
         val strokeColor: Int,
         val modifiedPixelCount: Int,
-        val backgroundLuminance: Float,
-        val backgroundStdDev: Float,
         val needsClutterGlow: Boolean,
     )
 
@@ -123,65 +113,6 @@ internal object TypesetterInpainter {
         val right = (ceil(blockRect.right.toDouble()).toInt() + marginX).coerceIn(left + 1, imageWidth)
         val bottom = (ceil(blockRect.bottom.toDouble()).toInt() + marginY).coerceIn(top + 1, imageHeight)
         return RoiBounds(left = left, top = top, right = right, bottom = bottom)
-    }
-
-    /**
-     * Convenience entry point for pure-JVM tests operating on a full-image [pixels] buffer.
-     */
-    fun inpaintFullImage(
-        pixels: IntArray,
-        imageWidth: Int,
-        imageHeight: Int,
-        block: TextBlock,
-        sfxMode: SfxTranslationMode = SfxTranslationMode.TRANSLATE_ALL,
-    ): InpaintResult? {
-        if (imageWidth <= 1 || imageHeight <= 1 || pixels.size < imageWidth * imageHeight) return null
-        val clamped = NormalizedBox(
-            left = block.left.coerceIn(0f, imageWidth.toFloat()),
-            top = block.top.coerceIn(0f, imageHeight.toFloat()),
-            right = block.right.coerceIn(0f, imageWidth.toFloat()),
-            bottom = block.bottom.coerceIn(0f, imageHeight.toFloat()),
-        )
-        val roi = computeRoiBounds(clamped, imageWidth, imageHeight) ?: return null
-        val roiW = roi.width
-        val roiH = roi.height
-        val roiPixels = IntArray(roiW * roiH)
-        for (y in 0 until roiH) {
-            System.arraycopy(
-                pixels,
-                (roi.top + y) * imageWidth + roi.left,
-                roiPixels,
-                y * roiW,
-                roiW,
-            )
-        }
-
-        val outcome = inpaintRoi(
-            roiPixels = roiPixels,
-            roiWidth = roiW,
-            roiHeight = roiH,
-            roiLeft = roi.left,
-            roiTop = roi.top,
-            blockRect = clamped,
-            isFreeText = block.isFreeText,
-            isSfx = block.isSfx,
-            sfxMode = sfxMode,
-            explicitBackgroundColor = block.backgroundColor,
-            explicitTextColor = block.textColor,
-        )
-
-        if (outcome.modifiedPixelCount > 0) {
-            for (y in 0 until roiH) {
-                System.arraycopy(
-                    roiPixels,
-                    y * roiW,
-                    pixels,
-                    (roi.top + y) * imageWidth + roi.left,
-                    roiW,
-                )
-            }
-        }
-        return outcome
     }
 
     fun inpaintRoi(
@@ -204,18 +135,14 @@ internal object TypesetterInpainter {
 
         if (isSfx && sfxMode == SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE) {
             val stats = computeRegionLuminanceStats(roiPixels, roiWidth, rx0, ry0, rx1, ry1)
-            val bgColor = explicitBackgroundColor?.let(::withOpaqueAlpha) ?: stats.averageColor
             val fgColor = explicitTextColor?.let(::withOpaqueAlpha) ?: adaptiveTextColor(stats.meanLum)
             val strokeColor = explicitBackgroundColor?.let(::withOpaqueAlpha) ?: contrastingStrokeForText(fgColor)
             return InpaintResult(
                 mode = InpaintMode.NO_ERASE_FLOATING,
                 layoutBox = blockRect,
-                backgroundColor = bgColor,
                 textColor = fgColor,
                 strokeColor = strokeColor,
                 modifiedPixelCount = 0,
-                backgroundLuminance = stats.meanLum,
-                backgroundStdDev = stats.stdDevLum,
                 needsClutterGlow = false,
             )
         }
@@ -526,12 +453,9 @@ internal object TypesetterInpainter {
         return InpaintResult(
             mode = InpaintMode.BUBBLE_INTERIOR_FILL,
             layoutBox = tightenedBox,
-            backgroundColor = bgColor,
             textColor = fgColor,
             strokeColor = bgColor,
             modifiedPixelCount = modifiedPixels,
-            backgroundLuminance = bgMeanLum,
-            backgroundStdDev = bgStdDev,
             needsClutterGlow = false,
         )
     }
@@ -982,32 +906,32 @@ internal object TypesetterInpainter {
             )
         }
         if (isDarkBgScene) {
-            absorbBrightStrokeFringesOnDarkBg(
+            absorbStrokeFringes(
                 strokeMask = strokeMask,
                 protectedBorderMask = protectedBorderMask,
                 lum = lum,
-                globalBgLum = globalBgLum,
                 roiW = roiW,
-                roiH = roiH,
                 bx0 = haloBoxX0,
                 by0 = haloBoxY0,
                 bx1 = haloBoxX1,
                 by1 = haloBoxY1,
                 steps = 3,
+                absorbBrightFringes = true,
+                thresholdLum = globalBgLum + 8f,
             )
         } else if (globalBgLum >= 220f) {
-            absorbDarkStrokeFringesOnBrightBg(
+            absorbStrokeFringes(
                 strokeMask = strokeMask,
                 protectedBorderMask = protectedBorderMask,
                 lum = lum,
-                globalBgLum = globalBgLum,
                 roiW = roiW,
-                roiH = roiH,
                 bx0 = haloBoxX0,
                 by0 = haloBoxY0,
                 bx1 = haloBoxX1,
                 by1 = haloBoxY1,
                 steps = 3,
+                absorbBrightFringes = false,
+                thresholdLum = globalBgLum - 8f,
             )
         }
 
@@ -1036,7 +960,6 @@ internal object TypesetterInpainter {
 
         // 6. Measure post-inpaint local background luminance & clutter variance for adaptive Chinese typography.
         val postStats = computeRegionLuminanceStats(roiPixels, roiW, rx0, ry0, rx1, ry1)
-        val bgColor = explicitBackgroundColor?.let(::withOpaqueAlpha) ?: postStats.averageColor
         val fgColor = explicitTextColor?.let(::withOpaqueAlpha) ?: adaptiveTextColor(postStats.meanLum)
         val strokeColor = explicitBackgroundColor?.let(::withOpaqueAlpha) ?: contrastingStrokeForText(fgColor)
         val needsClutterGlow = postStats.stdDevLum >= EXTREME_CLUTTER_STD_DEV_THRESHOLD
@@ -1044,12 +967,9 @@ internal object TypesetterInpainter {
         return InpaintResult(
             mode = InpaintMode.STROKE_MASK_INPAINT,
             layoutBox = blockRect,
-            backgroundColor = bgColor,
             textColor = fgColor,
             strokeColor = strokeColor,
             modifiedPixelCount = modifiedPixels,
-            backgroundLuminance = postStats.meanLum,
-            backgroundStdDev = postStats.stdDevLum,
             needsClutterGlow = needsClutterGlow,
         )
     }
@@ -1316,20 +1236,19 @@ internal object TypesetterInpainter {
         }
     }
 
-    private fun absorbBrightStrokeFringesOnDarkBg(
+    private fun absorbStrokeFringes(
         strokeMask: BooleanArray,
         protectedBorderMask: BooleanArray,
         lum: FloatArray,
-        globalBgLum: Float,
         roiW: Int,
-        roiH: Int,
         bx0: Int,
         by0: Int,
         bx1: Int,
         by1: Int,
         steps: Int,
+        absorbBrightFringes: Boolean,
+        thresholdLum: Float,
     ) {
-        val fringeFloor = globalBgLum + 8f
         var frontier = ArrayList<Int>()
         for (y in by0 until by1) {
             val rowOffset = y * roiW
@@ -1352,53 +1271,12 @@ internal object TypesetterInpainter {
                     if (nx !in bx0 until bx1 || ny !in by0 until by1) continue
                     val nIdx = ny * roiW + nx
                     if (strokeMask[nIdx] || protectedBorderMask[nIdx]) continue
-                    if (lum[nIdx] >= fringeFloor) {
-                        strokeMask[nIdx] = true
-                        next.add(nIdx)
+                    val matches = if (absorbBrightFringes) {
+                        lum[nIdx] >= thresholdLum
+                    } else {
+                        lum[nIdx] <= thresholdLum
                     }
-                }
-            }
-            frontier = next
-        }
-    }
-
-    private fun absorbDarkStrokeFringesOnBrightBg(
-        strokeMask: BooleanArray,
-        protectedBorderMask: BooleanArray,
-        lum: FloatArray,
-        globalBgLum: Float,
-        roiW: Int,
-        roiH: Int,
-        bx0: Int,
-        by0: Int,
-        bx1: Int,
-        by1: Int,
-        steps: Int,
-    ) {
-        val fringeCeiling = globalBgLum - 8f
-        var frontier = ArrayList<Int>()
-        for (y in by0 until by1) {
-            val rowOffset = y * roiW
-            for (x in bx0 until bx1) {
-                val idx = rowOffset + x
-                if (strokeMask[idx]) {
-                    frontier.add(idx)
-                }
-            }
-        }
-        repeat(steps) {
-            if (frontier.isEmpty()) return
-            val next = ArrayList<Int>()
-            for (cur in frontier) {
-                val x = cur % roiW
-                val y = cur / roiW
-                for (d in 0 until 8) {
-                    val nx = x + DX8[d]
-                    val ny = y + DY8[d]
-                    if (nx !in bx0 until bx1 || ny !in by0 until by1) continue
-                    val nIdx = ny * roiW + nx
-                    if (strokeMask[nIdx] || protectedBorderMask[nIdx]) continue
-                    if (lum[nIdx] <= fringeCeiling) {
+                    if (matches) {
                         strokeMask[nIdx] = true
                         next.add(nIdx)
                     }
@@ -1651,7 +1529,6 @@ internal object TypesetterInpainter {
     private data class RegionLuminanceStats(
         val meanLum: Float,
         val stdDevLum: Float,
-        val averageColor: Int,
     )
 
     private fun computeRegionLuminanceStats(
@@ -1663,23 +1540,13 @@ internal object TypesetterInpainter {
         ry1: Int,
     ): RegionLuminanceStats {
         var count = 0
-        var sumR = 0L
-        var sumG = 0L
-        var sumB = 0L
         var lumSum = 0.0
         var lumSqSum = 0.0
 
         for (y in ry0 until ry1) {
             val rowOffset = y * roiW
             for (x in rx0 until rx1) {
-                val argb = roiPixels[rowOffset + x]
-                val r = (argb shr 16) and 0xFF
-                val g = (argb shr 8) and 0xFF
-                val b = argb and 0xFF
-                sumR += r.toLong()
-                sumG += g.toLong()
-                sumB += b.toLong()
-                val l = luminance(r, g, b).toDouble()
+                val l = pixelLuminance(roiPixels[rowOffset + x]).toDouble()
                 lumSum += l
                 lumSqSum += l * l
                 count++
@@ -1689,20 +1556,13 @@ internal object TypesetterInpainter {
             return RegionLuminanceStats(
                 meanLum = 255f,
                 stdDevLum = 0f,
-                averageColor = LIGHT_STROKE_COLOR,
             )
         }
         val mean = lumSum / count.toDouble()
         val variance = (lumSqSum / count.toDouble() - mean * mean).coerceAtLeast(0.0)
-        val avgColor = packRgb(
-            (sumR / count).toInt().coerceIn(0, 255),
-            (sumG / count).toInt().coerceIn(0, 255),
-            (sumB / count).toInt().coerceIn(0, 255),
-        )
         return RegionLuminanceStats(
             meanLum = mean.toFloat(),
             stdDevLum = sqrt(variance).toFloat(),
-            averageColor = avgColor,
         )
     }
 

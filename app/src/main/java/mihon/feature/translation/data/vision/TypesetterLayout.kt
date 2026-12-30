@@ -15,8 +15,6 @@ internal object TypesetterLayout {
     const val MAX_FONT_SIZE_PX = 160f
     const val MIN_FONT_SCALE = 0.7f
     const val MAX_FONT_SCALE = 1.5f
-    private const val LOW_VARIANCE_THRESHOLD = 950f
-    private const val DOMINANT_CLUSTER_MIN_RATIO = 0.62f
     private const val COMFORT_SCALE_RATIO = 0.86f
     private const val VERTICAL_CELL_HEIGHT_FACTOR = 1.06f
     private const val VERTICAL_COLUMN_WIDTH_FACTOR = 1.22f
@@ -32,10 +30,6 @@ internal object TypesetterLayout {
         "!?", "?!", "!!", "??",
         "!？", "！?", "?！", "？!",
     )
-
-    private const val DARK_INK_COLOR = 0xFF181818.toInt()
-    private const val LIGHT_INK_COLOR = 0xFFF5F5F5.toInt()
-    private const val DEFAULT_WHITE_BG = 0xFFFFFFFF.toInt()
 
     private val CLOSING_PUNCTUATION = setOf(
         '。', '，', '、', '！', '？', '：', '；',
@@ -74,19 +68,6 @@ internal object TypesetterLayout {
         '「', '」', '『', '』',
         '【', '】', '《', '》',
         '〈', '〉', '〔', '〕',
-    )
-
-    enum class BackingStyle {
-        SOLID_BUBBLE,
-        SOFT_TRANSLUCENT_WITH_STROKE,
-        FLOATING_STROKE_ONLY,
-    }
-
-    data class BackgroundSample(
-        val dominantColor: Int,
-        val textColor: Int,
-        val variance: Float,
-        val isLowVariance: Boolean,
     )
 
     data class VerticalGlyph(
@@ -164,21 +145,6 @@ internal object TypesetterLayout {
         return block.isVertical || block.height > block.width * VERTICAL_ASPECT_THRESHOLD
     }
 
-    fun resolveBackingStyle(
-        block: TextBlock,
-        sample: BackgroundSample,
-        sfxMode: SfxTranslationMode,
-    ): BackingStyle {
-        if (block.isSfx && sfxMode == SfxTranslationMode.FLOATING_OUTLINE_NO_ERASE) {
-            return BackingStyle.FLOATING_STROKE_ONLY
-        }
-        return if (sample.isLowVariance) {
-            BackingStyle.SOLID_BUBBLE
-        } else {
-            BackingStyle.SOFT_TRANSLUCENT_WITH_STROKE
-        }
-    }
-
     fun mapVerticalGlyph(ch: Char): VerticalGlyph {
         return when (ch) {
             in ROTATABLE_VERTICAL_PUNCTUATION -> {
@@ -205,115 +171,8 @@ internal object TypesetterLayout {
         }
     }
 
-    fun analyzeBorderPixels(
-        pixels: IntArray,
-        explicitBackgroundColor: Int? = null,
-        explicitTextColor: Int? = null,
-    ): BackgroundSample {
-        if (pixels.isEmpty()) {
-            val bg = explicitBackgroundColor?.let(::withOpaqueAlpha) ?: DEFAULT_WHITE_BG
-            val fg = explicitTextColor?.let(::withOpaqueAlpha) ?: contrastingTextColor(bg)
-            return BackgroundSample(
-                dominantColor = bg,
-                textColor = fg,
-                variance = 0f,
-                isLowVariance = true,
-            )
-        }
-
-        // Quantize RGB into 8x8x8 buckets so thin black ink lines crossing a bubble border don't skew fill color
-        val bucketCounts = IntArray(512)
-        val bucketSumR = LongArray(512)
-        val bucketSumG = LongArray(512)
-        val bucketSumB = LongArray(512)
-
-        var lumSum = 0.0
-        var lumSqSum = 0.0
-
-        for (argb in pixels) {
-            val r = (argb shr 16) and 0xFF
-            val g = (argb shr 8) and 0xFF
-            val b = argb and 0xFF
-            val bucket = ((r shr 5) shl 6) or ((g shr 5) shl 3) or (b shr 5)
-            bucketCounts[bucket]++
-            bucketSumR[bucket] += r.toLong()
-            bucketSumG[bucket] += g.toLong()
-            bucketSumB[bucket] += b.toLong()
-
-            val lum = luminance(r, g, b).toDouble()
-            lumSum += lum
-            lumSqSum += lum * lum
-        }
-
-        var bestBucket = 0
-        var bestCount = 0
-        for (i in bucketCounts.indices) {
-            if (bucketCounts[i] > bestCount) {
-                bestCount = bucketCounts[i]
-                bestBucket = i
-            }
-        }
-
-        val dominantR = (bucketSumR[bestBucket] / bestCount).toInt().coerceIn(0, 255)
-        val dominantG = (bucketSumG[bestBucket] / bestCount).toInt().coerceIn(0, 255)
-        val dominantB = (bucketSumB[bestBucket] / bestCount).toInt().coerceIn(0, 255)
-
-        // Include immediately adjacent buckets when computing cluster ratio so subtle JPEG noise stays low-variance
-        val bestBr = (bestBucket shr 6) and 0x07
-        val bestBg = (bestBucket shr 3) and 0x07
-        val bestBb = bestBucket and 0x07
-        var clusterCount = 0
-        for (dr in -1..1) {
-            val nr = bestBr + dr
-            if (nr !in 0..7) continue
-            for (dg in -1..1) {
-                val ng = bestBg + dg
-                if (ng !in 0..7) continue
-                for (db in -1..1) {
-                    val nb = bestBb + db
-                    if (nb !in 0..7) continue
-                    clusterCount += bucketCounts[(nr shl 6) or (ng shl 3) or nb]
-                }
-            }
-        }
-
-        val count = pixels.size.toDouble()
-        val meanLum = lumSum / count
-        val variance = (lumSqSum / count - meanLum * meanLum).coerceAtLeast(0.0).toFloat()
-        val clusterRatio = clusterCount.toFloat() / pixels.size.toFloat()
-
-        val sampledDominant = packRgb(dominantR, dominantG, dominantB)
-        val finalBg = explicitBackgroundColor?.let(::withOpaqueAlpha) ?: sampledDominant
-        val finalFg = explicitTextColor?.let(::withOpaqueAlpha) ?: contrastingTextColor(finalBg)
-        val isLowVariance = variance <= LOW_VARIANCE_THRESHOLD || clusterRatio >= DOMINANT_CLUSTER_MIN_RATIO
-
-        return BackgroundSample(
-            dominantColor = finalBg,
-            textColor = finalFg,
-            variance = variance,
-            isLowVariance = isLowVariance,
-        )
-    }
-
-    fun contrastingTextColor(backgroundColor: Int): Int {
-        val r = (backgroundColor shr 16) and 0xFF
-        val g = (backgroundColor shr 8) and 0xFF
-        val b = backgroundColor and 0xFF
-        return if (luminance(r, g, b) >= 140f) DARK_INK_COLOR else LIGHT_INK_COLOR
-    }
-
     fun withAlpha(color: Int, alpha: Int): Int {
         return ((alpha.coerceIn(0, 255)) shl 24) or (color and 0x00FFFFFF)
-    }
-
-    private fun withOpaqueAlpha(color: Int): Int = withAlpha(color, 0xFF)
-
-    private fun packRgb(r: Int, g: Int, b: Int): Int {
-        return (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
-    }
-
-    private fun luminance(r: Int, g: Int, b: Int): Float {
-        return 0.299f * r + 0.587f * g + 0.114f * b
     }
 
     fun computeOptimalLayout(

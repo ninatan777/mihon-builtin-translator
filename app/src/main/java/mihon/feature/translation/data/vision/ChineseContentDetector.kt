@@ -36,19 +36,7 @@ internal object ChineseContentDetector {
         val katakana: Int,
         val markerHits: Int,
         val phraseHits: Int,
-    ) {
-        val cjk: Int
-            get() = hanzi + hiragana + katakana
-
-        val hanziRatio: Float
-            get() = if (cjk > 0) hanzi.toFloat() / cjk.toFloat() else 0f
-
-        val hiraganaRatio: Float
-            get() = if (cjk > 0) hiragana.toFloat() / cjk.toFloat() else 0f
-
-        val kanaRatio: Float
-            get() = if (cjk > 0) (hiragana + katakana).toFloat() / cjk.toFloat() else 0f
-    }
+    )
 
     data class PageLanguageAnalysis(
         val isChinese: Boolean,
@@ -57,19 +45,7 @@ internal object ChineseContentDetector {
         val katakana: Int,
         val markerHits: Int,
         val phraseHits: Int,
-    ) {
-        val cjk: Int
-            get() = hanzi + hiragana + katakana
-
-        val hanziRatio: Float
-            get() = if (cjk > 0) hanzi.toFloat() / cjk.toFloat() else 0f
-
-        val hiraganaRatio: Float
-            get() = if (cjk > 0) hiragana.toFloat() / cjk.toFloat() else 0f
-
-        val kanaRatio: Float
-            get() = if (cjk > 0) (hiragana + katakana).toFloat() / cjk.toFloat() else 0f
-    }
+    )
 
     fun analyzeText(text: String): TextLanguageStats {
         if (text.isBlank()) {

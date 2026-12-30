@@ -292,12 +292,6 @@ class TranslationPreferences(
     }
 
     @Synchronized
-    fun clearPretranslatedChaptersForManga(mangaId: Long) {
-        if (mangaId <= 0L) return
-        clearPretranslatedChaptersForMangas(setOf(mangaId))
-    }
-
-    @Synchronized
     fun clearPretranslatedChaptersForMangas(mangaIds: Set<Long>) {
         if (mangaIds.isEmpty()) return
         val current = pretranslatedChapterEntries.get()
@@ -538,7 +532,6 @@ class TranslationPreferences(
         const val DEFAULT_MODEL_MIRROR_URL = "https://hf-mirror.com"
         const val OFFICIAL_HF_BASE_URL = "https://huggingface.co"
         const val DEFAULT_CACHE_MAX_SIZE_MB = 500
-        val CACHE_SIZE_PRESETS_MB: List<Int> = listOf(0, 100, 250, 500, 1024, 2048)
         const val CONFIG_CACHE_VERSION = "v12"
         const val RENDER_CACHE_VERSION = "v7"
     }

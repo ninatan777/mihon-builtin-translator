@@ -475,12 +475,6 @@ class ChapterPretranslateManager internal constructor(
         }
     }
 
-    internal fun refreshPersistedStates() {
-        synchronized(queueLock) {
-            rebuildChapterStatesLocked()
-        }
-    }
-
     private fun rebuildChapterStatesLocked() {
         _chapterStates.value = computeMergedChapterStates()
     }

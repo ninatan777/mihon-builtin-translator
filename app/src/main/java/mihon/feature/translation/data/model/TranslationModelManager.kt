@@ -88,9 +88,6 @@ class TranslationModelManager(
             isInstalled(TranslationModelId.OCR_DECODER) &&
             isInstalled(TranslationModelId.OCR_VOCAB)
 
-    val isAllM2Installed: Boolean
-        get() = TranslationModelId.M2_VISION_MODELS.all(::isInstalled)
-
     val isLocalLlmReady: Boolean
         get() = isInstalled(TranslationModelId.LOCAL_LLM_SAKURA_1_5B)
 
@@ -108,10 +105,6 @@ class TranslationModelManager(
 
     fun registerOnModelChanged(listener: (Set<TranslationModelId>) -> Unit) {
         changeListeners.add(listener)
-    }
-
-    fun refreshStatesFromDisk() {
-        _states.value = scanDiskStates()
     }
 
     fun downloadAllModels(): Job {
@@ -425,15 +418,6 @@ class TranslationModelManager(
                 updateState(id, ModelInstallState.NotInstalled)
                 bumpVersion()
                 debugLogger?.info(STAGE) { "Deleted model ${id.localFileName}" }
-            }
-        }
-    }
-
-    suspend fun deleteAllModels() {
-        withContext(dispatcher) {
-            cancelAllDownloads()
-            for (id in TranslationModelId.entries) {
-                deleteModel(id)
             }
         }
     }
