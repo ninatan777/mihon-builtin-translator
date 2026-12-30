@@ -218,6 +218,22 @@ class FallbackTranslatorTest {
         }
 
     @Test
+    fun `a successful half cannot hide a parse failure in the other cloud response`() = runTest {
+        val (router, cloud, local) = setup(TranslationEngineMode.CLOUD_WITH_LOCAL_FALLBACK)
+        val page = (1..4).map { blocks.single().copy(id = it) }
+        val incomplete = TranslationBatchResult.Failure(TranslationFailure.ParseError())
+        coEvery { cloud.translatePage(any(), any()) } returnsMany listOf(
+            TranslationBatchResult.Failure(TranslationFailure.ContentFiltered()),
+            TranslationBatchResult.Success(mapOf(1 to "甲", 2 to "乙"), "cloud"),
+            incomplete,
+        )
+
+        router.translatePage(page, context) shouldBe incomplete
+        coVerify(exactly = 3) { val _ = cloud.translatePage(any(), any()) }
+        coVerify(exactly = 0) { val _ = local.translatePage(any(), any()) }
+    }
+
+    @Test
     fun `SMART_SPLIT_HYBRID keeps clean cloud bubbles when local model is not installed after partial cloud success`() =
         runTest {
             val fourBlocks = (1..4).map { id ->

@@ -25,6 +25,8 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import java.net.SocketTimeoutException
 import java.time.ZoneOffset
@@ -472,6 +474,47 @@ class OpenAiCompatibleTranslatorTest {
                 .shouldBeInstanceOf<TranslationBatchResult.Success>()
             allBlankResult.translations shouldBe mapOf(1 to "")
         }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            """{"1":"你好"}""",
+            """{"1":""}""",
+            """{"1":"对不起","2":null}""",
+            """{"1":"你好","99":"其他"}""",
+            """[{"id":1,"text":"甲"},{"id":"1","text":"乙"}]""",
+            """[{"id":1,"text":"甲"},{"id":[2],"text":"乙"}]""",
+            """[{"id":{"value":1},"text":"甲"},{"id":2,"text":"乙"}]""",
+            """{"1":"甲"} [{"id":2,"text":"乙"}]""",
+        ],
+    )
+    fun `an incomplete cloud response is a parse failure without a retry`(content: String) = runTest {
+        var requests = 0
+        val translator = translatorWithInterceptor { req ->
+            requests++
+            jsonResponse(req, 200, completionBody(content))
+        }
+
+        translator.translatePage(sampleBlocks(), TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Failure>()
+            .error.shouldBeInstanceOf<TranslationFailure.ParseError>()
+        requests shouldBe 1
+    }
+
+    @Test
+    fun `uses the first complete candidate and keeps explicit blanks for active blocks only`() = runTest {
+        val content = """{"1":"示例"} [{"id":99,"text":"其他"},{"id":"2","text":"乙"},{"id":1,"text":""}]"""
+        val translator = translatorWithInterceptor { req -> jsonResponse(req, 200, completionBody(content)) }
+        val blocks = sampleBlocks() + sampleBlocks().first().copy(id = 3, originalText = " ")
+
+        translator.translatePage(blocks, TranslationContext())
+            .shouldBeInstanceOf<TranslationBatchResult.Success>()
+            .translations shouldBe mapOf(2 to "乙", 1 to "")
+    }
+
+    private fun completionBody(content: String): String {
+        return """{"choices":[{"message":{"role":"assistant","content":${json.encodeToString(content)}}}]}"""
+    }
 
     @Test
     fun `auto-retries once on transient 429 503 or IOException and never retries 400 401 402 403 404`() =

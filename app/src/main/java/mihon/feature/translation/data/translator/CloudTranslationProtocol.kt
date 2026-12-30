@@ -10,7 +10,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import mihon.feature.translation.domain.model.TextBlock
 import mihon.feature.translation.domain.model.TranslationBatchResult
 import mihon.feature.translation.domain.model.TranslationContext
@@ -345,7 +344,7 @@ object CloudTranslationProtocol {
         val candidates = extractCandidateJsonPayloads(rawContent)
         var parsedAnyJson = false
         var lastParseError: Exception? = null
-        var mapped: Map<Int, String> = emptyMap()
+        var filtered: Map<Int, String>? = null
 
         for (candidate in candidates) {
             val element = try {
@@ -356,10 +355,11 @@ object CloudTranslationProtocol {
             }
             parsedAnyJson = true
             val extracted = extractTranslationMap(element)
-            if (extracted.isNotEmpty()) {
-                mapped = extracted
-                break
-            }
+            if (extracted.isEmpty()) continue
+
+            // A partial example can precede the answer. Never combine IDs from separate candidates.
+            filtered = extracted.filterKeys { it in expectedIds }
+            if (filtered.size == expectedIds.size) break
         }
 
         if (!parsedAnyJson) {
@@ -377,7 +377,7 @@ object CloudTranslationProtocol {
             )
         }
 
-        if (mapped.isEmpty()) {
+        if (filtered == null) {
             if (isRefusalText(rawContent)) {
                 return TranslationBatchResult.Failure(
                     TranslationFailure.ContentFiltered("Provider refused to translate content"),
@@ -391,8 +391,7 @@ object CloudTranslationProtocol {
             )
         }
 
-        val filtered = mapped.filterKeys { it in expectedIds }
-        if (filtered.isEmpty()) {
+        if (filtered.isEmpty() || filtered.size != expectedIds.size) {
             val snippet = summarizeRawSnippet(rawContent)
             return TranslationBatchResult.Failure(
                 TranslationFailure.ParseError(
@@ -433,9 +432,8 @@ object CloudTranslationProtocol {
             is JsonArray -> {
                 for (item in element) {
                     val obj = item as? JsonObject ?: continue
-                    val id = obj["id"]?.jsonPrimitive?.intOrNull
-                        ?: obj["id"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                        ?: continue
+                    val idValue = obj["id"] as? JsonPrimitive ?: continue
+                    val id = idValue.intOrNull ?: idValue.contentOrNull?.toIntOrNull() ?: continue
                     val text = (
                         obj["text"]
                             ?: obj["translation"]

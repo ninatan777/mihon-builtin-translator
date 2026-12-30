@@ -101,10 +101,7 @@ class FallbackTranslator(
             acc = state,
         )
 
-        val nonRecoverable = state.abortFailure
-        if (nonRecoverable != null && state.cloudTranslations.isEmpty()) {
-            return nonRecoverable
-        }
+        state.abortFailure?.let { return it }
 
         val unhandledFallbackBlocks = state.localFallbackBlocks.filter { block ->
             block.id !in state.cloudTranslations
